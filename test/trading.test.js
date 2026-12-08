@@ -36,6 +36,7 @@ const fill = (id, extra = {}) => ({
   executionId: `fill-${id}`, orderId: 'same-order', symbol: 'AAPL', quote: 'USDC', side: 'BUY',
   qty: '0.01', price: '3', executionAt: id, ...extra
 })
+const opened = time => ({ positionOpenedAt: time, positionOpenedDaysAgo: time === null ? null : Math.floor((Date.now() - time) / 86400000) })
 const page = (rows, current = 1, total = rows.length) => ({ total, page: current, size: 100, rows })
 const limit = extra => ({ symbol: 'aapl', amountInUSD: 10, entryPrice: '3.00', tradingSession: 'RTH', ...extra })
 const direct = extra => ({ symbol: 'aapl', orderType: 'LIMIT', price: '3', quantity: '1', tradingSession: 'RTH', ...extra })
@@ -1732,7 +1733,7 @@ for (const Client of [NodeClient, GasClient]) {
     const wallet = await client.getEquityWallet()
     const portfolio = await client.getPortfolio()
     assert.deepEqual(wallet.OKTA, {
-      amount: '27.44440023', costBasisUsd: '219.55520184',
+      amount: '27.44440023', ...opened(0), costBasisUsd: '219.55520184',
       unrealizedPnlUsd: '54.88880046', unrealizedPnlPercent: '25'
     })
     assert.equal(portfolio.positions.OKTA.amount, 27.44440023)
@@ -1976,7 +1977,7 @@ for (const Client of [NodeClient, GasClient]) {
       ? page(call.payload.current === '1' ? rows : [fill(100, { qty: '0.02', executionAt: 0 })], Number(call.payload.current), 101)
       : undefined
     assert.deepEqual(await client.getEquityWallet({ startTime: 0, endTime: 100, recvWindow: 10000 }), {
-      AAPL: { amount: '2', costBasisUsd: '6', unrealizedPnlUsd: '0', unrealizedPnlPercent: '0' }
+      AAPL: { amount: '2', ...opened(0), costBasisUsd: '6', unrealizedPnlUsd: '0', unrealizedPnlPercent: '0' }
     })
     const history = calls.filter(call => call.path.endsWith('/trade/history'))
     assert.deepEqual(history.map(call => call.payload.current), ['1', '2'])
@@ -2068,8 +2069,8 @@ for (const Client of [NodeClient, GasClient]) {
       ? { symbol: call.payload.symbol, bidPrice: call.payload.symbol === 'NVDA' ? '300' : '200' } : undefined
     const wallet = await client.getEquityWallet()
     assert.deepEqual(wallet, {
-      AAPL: { amount: '3', costBasisUsd: '450', unrealizedPnlUsd: '150', unrealizedPnlPercent: '33.333333333333333333333333' },
-      NVDA: { amount: '3', costBasisUsd: '750', unrealizedPnlUsd: '150', unrealizedPnlPercent: '20' }
+      AAPL: { amount: '3', ...opened(0), costBasisUsd: '450', unrealizedPnlUsd: '150', unrealizedPnlPercent: '33.333333333333333333333333' },
+      NVDA: { amount: '3', ...opened(9), costBasisUsd: '750', unrealizedPnlUsd: '150', unrealizedPnlPercent: '20' }
     })
     assert.equal(calls.filter(call => call.path.endsWith('/quote')).length, 2)
     calls.length = 0
@@ -2086,6 +2087,34 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(calls.filter(call => call.path.endsWith('/quote')).length, 2)
   })
 
+  check('reports opening times and complete elapsed days for reopened positions', async ({ client, state }) => {
+    const originalNow = Date.now
+    const now = 2000000000
+    const day = 86400000
+    Date.now = () => now
+    try {
+      state.trades = page([
+        fill(0, { qty: '2', executionAt: now - 10 * day }),
+        fill(1, { side: 'SELL', qty: '2', executionAt: now - 9 * day }),
+        fill(2, { qty: '3', executionAt: now - 2 * day }),
+        fill(3, { side: 'SELL', qty: '1', executionAt: now - day }),
+        fill(4, { symbol: 'MSFT', qty: '1', executionAt: now - day + 1 }),
+        fill(5, { symbol: 'NVDA', qty: '1', executionAt: now + 1 })
+      ].reverse())
+      const wallet = await client.getEquityWallet({ endTime: now + 100 })
+      const portfolio = await client.getPortfolio({ endTime: now + 100 })
+      for (const positions of [wallet, portfolio.positions]) {
+        assert.equal(positions.AAPL.positionOpenedAt, now - 2 * day)
+        assert.equal(positions.AAPL.positionOpenedDaysAgo, 2)
+        assert.equal(positions.MSFT.positionOpenedDaysAgo, 0)
+        assert.equal(positions.NVDA.positionOpenedAt, now + 1)
+        assert.equal(positions.NVDA.positionOpenedDaysAgo, null)
+      }
+    } finally {
+      Date.now = originalNow
+    }
+  })
+
   check('reports signed decimal losses and combines gains with losses before computing global PnL', async ({ client, state }) => {
     state.trades = page([
       fill(0, { qty: '0.3', price: '0.1' }),
@@ -2094,8 +2123,8 @@ for (const Client of [NodeClient, GasClient]) {
     state.handler = call => call.path.endsWith('/quote')
       ? { bidPrice: call.payload.symbol === 'AAPL' ? '0.08' : '0.12' } : undefined
     assert.deepEqual(await client.getEquityWallet(), {
-      AAPL: { amount: '0.3', costBasisUsd: '0.03', unrealizedPnlUsd: '-0.006', unrealizedPnlPercent: '-20' },
-      MSFT: { amount: '0.3', costBasisUsd: '0.03', unrealizedPnlUsd: '0.006', unrealizedPnlPercent: '20' }
+      AAPL: { amount: '0.3', ...opened(0), costBasisUsd: '0.03', unrealizedPnlUsd: '-0.006', unrealizedPnlPercent: '-20' },
+      MSFT: { amount: '0.3', ...opened(1), costBasisUsd: '0.03', unrealizedPnlUsd: '0.006', unrealizedPnlPercent: '20' }
     })
     const portfolio = await client.getPortfolio()
     assert.equal(portfolio.positions.AAPL.unrealizedPnlUsd, -0.006)
@@ -2118,11 +2147,11 @@ for (const Client of [NodeClient, GasClient]) {
       ])
       const wallet = await client.getEquityWallet()
       assert.deepEqual(wallet.AAPL, {
-        amount: '1', costBasisUsd: null, unrealizedPnlUsd: null, unrealizedPnlPercent: null
+        amount: '1', ...opened(null), costBasisUsd: null, unrealizedPnlUsd: null, unrealizedPnlPercent: null
       })
       const portfolio = await client.getPortfolio()
       assert.deepEqual(portfolio.positions.AAPL, {
-        amount: 1, amountExact: '1', quote: 3, usd: 3, weight: 0.5,
+        amount: 1, amountExact: '1', quote: 3, usd: 3, weight: 0.5, ...opened(null),
         costBasisUsd: null, unrealizedPnlUsd: null, unrealizedPnlPercent: null
       })
       assert.deepEqual(portfolio.totals, {
@@ -2138,7 +2167,7 @@ for (const Client of [NodeClient, GasClient]) {
       { symbol: 'MSFT', bidPrice: '3' }]) {
       state.quote = quote
       assert.deepEqual(await client.getEquityWallet(), {
-        AAPL: { amount: '1', costBasisUsd: '3', unrealizedPnlUsd: null, unrealizedPnlPercent: null }
+        AAPL: { amount: '1', ...opened(0), costBasisUsd: '3', unrealizedPnlUsd: null, unrealizedPnlPercent: null }
       })
     }
     state.handler = call => call.path.endsWith('/quote') ? { httpStatus: 503, rawBody: 'unavailable' } : undefined
@@ -2152,7 +2181,7 @@ for (const Client of [NodeClient, GasClient]) {
     assert.deepEqual(await client.getPortfolio({ startTime: 1, endTime: 5, recvWindow: 20000 }), {
       totals: { totalUsd: 6805, positionsUsd: 900, cashUsd: 5905, unrealizedPnlUsd: 150, unrealizedPnlPercent: 20 },
       cash: { USDC: { amount: 5905, quote: 1, usd: 5905, weight: 0.8677 } },
-      positions: { NVDA: { amount: 3, amountExact: '3', quote: 300, usd: 900, weight: 0.1323,
+      positions: { NVDA: { amount: 3, amountExact: '3', quote: 300, usd: 900, weight: 0.1323, ...opened(0),
         costBasisUsd: 750, unrealizedPnlUsd: 150, unrealizedPnlPercent: 20 } }
     })
     assert.equal(calls.filter(call => call.path.endsWith('/quote')).length, 1)
@@ -2183,9 +2212,9 @@ for (const Client of [NodeClient, GasClient]) {
       const report = await client.getPortfolio()
       assert.deepEqual(report.totals, { totalUsd: null, positionsUsd: null, cashUsd: 10,
         unrealizedPnlUsd: null, unrealizedPnlPercent: null })
-      assert.deepEqual(report.positions.AAPL, { amount: 1, amountExact: '1', quote: null, usd: null, weight: null,
+      assert.deepEqual(report.positions.AAPL, { amount: 1, amountExact: '1', quote: null, usd: null, weight: null, ...opened(0),
         costBasisUsd: 3, unrealizedPnlUsd: null, unrealizedPnlPercent: null })
-      assert.deepEqual(report.positions.MSFT, { amount: 2, amountExact: '2', quote: 3, usd: 6, weight: null,
+      assert.deepEqual(report.positions.MSFT, { amount: 2, amountExact: '2', quote: 3, usd: 6, weight: null, ...opened(1),
         costBasisUsd: 6, unrealizedPnlUsd: 0, unrealizedPnlPercent: 0 })
       assert.equal(report.cash.USDC.weight, null)
       await assert.rejects(client.createMarketOrder({ symbol: 'AAPL', amountInUSD: 10, side: 'SELL' }), /bidPrice/)
@@ -2206,9 +2235,9 @@ for (const Client of [NodeClient, GasClient]) {
       const report = await client.getPortfolio()
       assert.deepEqual(report.totals, { totalUsd: null, positionsUsd: null, cashUsd: 10,
         unrealizedPnlUsd: null, unrealizedPnlPercent: null })
-      assert.deepEqual(report.positions.AAPL, { amount: 1, amountExact: '1', quote: null, usd: null, weight: null,
+      assert.deepEqual(report.positions.AAPL, { amount: 1, amountExact: '1', quote: null, usd: null, weight: null, ...opened(0),
         costBasisUsd: 3, unrealizedPnlUsd: null, unrealizedPnlPercent: null })
-      assert.deepEqual(report.positions.MSFT, { amount: 2, amountExact: '2', quote: 3, usd: 6, weight: null,
+      assert.deepEqual(report.positions.MSFT, { amount: 2, amountExact: '2', quote: 3, usd: 6, weight: null, ...opened(1),
         costBasisUsd: 6, unrealizedPnlUsd: 0, unrealizedPnlPercent: 0 })
       assert.equal(report.cash.USDC.weight, null)
     }

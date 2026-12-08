@@ -33,6 +33,7 @@ export const getPortfolio = async (main, options = {}) => {
   for (const [symbol, position] of equity) {
     const entry = {
       amount: reportNumber(position.amount), amountExact: position.amount.toString(), quote: null, usd: null, weight: null,
+      positionOpenedAt: position.positionOpenedAt, positionOpenedDaysAgo: position.positionOpenedDaysAgo,
       costBasisUsd: position.costBasis === null ? null : reportNumber(position.costBasis),
       ...unrealizedPnl(position.value, position.costBasis, true)
     }

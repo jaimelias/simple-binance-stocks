@@ -327,7 +327,9 @@ The request field is `current`; the response field is `page`. Both methods retur
 
 Fetches all sequential trade-history pages with `size: 100`, without symbol or side filters, then one current quote per nonzero estimated position. The end time is captured once. Pagination metadata must match the requested page and size and a stable total; incomplete, repeated, nonadvancing, inconsistent, malformed, or failed pages reject the operation rather than return a partial estimate. Identical complete rows are deduplicated by `executionId`; conflicting rows sharing an ID are rejected. The final distinct execution count must equal the reported total, so duplicate rows cannot conceal missing fills. Each fill requires positive decimal-string `qty` and `price`, and a nonnegative safe integer `executionAt`. BUY and SELL totals are aggregated exactly before subtraction. Zero final holdings are omitted.
 
-All available wallet values are decimal strings. `costBasisUsd` is the remaining acquisition cost before fees, reconstructed using a moving weighted average after sorting fills by `executionAt`. BUY adds `qty × price`; SELL removes the proportional cost of the sold shares, without subtracting sale proceeds. Closing a position resets its cost basis before any later purchases. Proportional cost reductions and PnL percentages use half-up decimal division to 24 decimal places, extended for tiny quotients to retain at least 24 significant digits; amounts remain exact.
+Wallet amounts and monetary values are decimal strings when available. `costBasisUsd` is the remaining acquisition cost before fees, reconstructed using a moving weighted average after sorting fills by `executionAt`. BUY adds `qty × price`; SELL removes the proportional cost of the sold shares, without subtracting sale proceeds. Closing a position resets its cost basis before any later purchases. Proportional cost reductions and PnL percentages use half-up decimal division to 24 decimal places, extended for tiny quotients to retain at least 24 significant digits; amounts remain exact.
+
+Each wallet and portfolio position includes `positionOpenedAt`, the execution timestamp in epoch milliseconds of the BUY that began its current reconstructed holding period. A complete sell resets the opening time; partial sells and later buys do not. `positionOpenedDaysAgo` is the number of complete 24-hour periods from that timestamp to the current time captured once for the equity snapshot, rounded down to an integer. It is independent of the requested `endTime`. Both fields are `null` if the selected fills cannot establish a chronological holding period, including ambiguous BUY/SELL ordering at the same timestamp. A future opening timestamp is retained but its days-ago value is `null`. These are estimates from the selected trade window, which may omit earlier holdings or non-trade adjustments; they do not identify the purchase lots still held.
 
 `unrealizedPnlUsd = amount × currentBid − costBasisUsd`. `unrealizedPnlPercent = unrealizedPnlUsd / costBasisUsd × 100`, so `'20'` means 20%. Both fields are estimates before fees, slippage, and taxes, using current bids rather than historical quotes. A successful quote response without a matching positive bid preserves the amount and known cost basis but returns `null` for both PnL fields. A failed quote request rejects the wallet.
 
@@ -335,7 +337,8 @@ All available wallet values are decimal strings. `costBasisUsd` is the remaining
 const equity = await client.getEquityWallet()
 // {
 //   NVDA: {
-//     amount: '3', costBasisUsd: '750',
+//     amount: '3', positionOpenedAt: 1735900115000, positionOpenedDaysAgo: 30,
+//     costBasisUsd: '750',
 //     unrealizedPnlUsd: '150', unrealizedPnlPercent: '20'
 //   }
 // }
@@ -371,6 +374,7 @@ const portfolio = await client.getPortfolio()
 //   positions: {
 //     NVDA: {
 //       amount: 3, amountExact: '3', quote: 300, usd: 900, weight: 0.1323,
+//       positionOpenedAt: 1735900115000, positionOpenedDaysAgo: 30,
 //       costBasisUsd: 750, unrealizedPnlUsd: 150, unrealizedPnlPercent: 20
 //     }
 //   }

@@ -17,29 +17,32 @@ const remainingCost = fills => {
   fills.sort((left, right) => left.executionAt - right.executionAt)
   let amount = new Decimal('0')
   let cost = new Decimal('0')
+  let positionOpenedAt = null
   for (let i = 0; i < fills.length; i++) {
     const fill = fills[i]
     if (i > 0 && fill.executionAt === fills[i - 1].executionAt && fill.side !== fills[i - 1].side) {
-      return null
+      return { cost: null, positionOpenedAt: null }
     }
     if (fill.side === 'BUY') {
+      if (amount.isZero()) positionOpenedAt = fill.executionAt
       amount = amount.plus(fill.quantity)
       cost = cost.plus(fill.quantity.times(fill.price))
     } else {
-      if (fill.quantity.gt(amount)) return null
+      if (fill.quantity.gt(amount)) return { cost: null, positionOpenedAt: null }
       const remaining = amount.minus(fill.quantity)
       cost = remaining.isZero() ? new Decimal('0') : cost.times(remaining).div(amount)
       amount = remaining
     }
   }
-  return cost
+  return { cost, positionOpenedAt }
 }
 
 /** Internal shared snapshot: complete fill history, remaining basis, and one bid per position. */
 export const getEquitySnapshot = async (main, options = {}) => {
+  const now = Date.now()
   const input = publicOptions(options, ['startTime', 'endTime', 'recvWindow'])
   const window = { startTime: 0, ...input }
-  if (window.endTime === undefined) window.endTime = Date.now()
+  if (window.endTime === undefined) window.endTime = now
   tradeHistory(window)
   const executions = new Map()
   const totals = new Map()
@@ -94,7 +97,12 @@ export const getEquitySnapshot = async (main, options = {}) => {
       throw new RangeError(`The selected trade window cannot establish a nonnegative holding estimate for ${symbol}`)
     }
     const amount = balance.BUY.minus(balance.SELL)
-    if (!amount.isZero()) positions.set(symbol, { amount, costBasis: remainingCost(balance.fills), bid: null, value: null })
+    if (!amount.isZero()) {
+      const { cost, positionOpenedAt } = remainingCost(balance.fills)
+      const positionOpenedDaysAgo = positionOpenedAt !== null && positionOpenedAt <= now
+        ? Math.floor((now - positionOpenedAt) / 86400000) : null
+      positions.set(symbol, { amount, costBasis: cost, positionOpenedAt, positionOpenedDaysAgo, bid: null, value: null })
+    }
   }
   for (const [symbol, position] of positions) {
     const quote = await main.getQuote(symbol)
@@ -118,6 +126,8 @@ export const getEquityWallet = async (main, options = {}) => {
   for (const [symbol, position] of positions) {
     wallet[symbol] = {
       amount: position.amount.toString(),
+      positionOpenedAt: position.positionOpenedAt,
+      positionOpenedDaysAgo: position.positionOpenedDaysAgo,
       costBasisUsd: position.costBasis?.toString() ?? null,
       ...unrealizedPnl(position.value, position.costBasis)
     }
