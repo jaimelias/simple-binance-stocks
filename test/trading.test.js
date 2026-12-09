@@ -1110,15 +1110,11 @@ for (const Client of [NodeClient, GasClient]) {
     assert.ok(calls.filter(call => call.path.endsWith('/quote')).every(call => call.payload.symbol === 'AAPL'))
   })
 
-  check('rejectMarketable compares sub-number-precision quote differences exactly', async ({ client, calls, state }) => {
+  check('rejectMarketable compares converted quote prices', async ({ client, calls, state }) => {
     state.quote = { bidPrice: '2.99999999999999999999', askPrice: '3.00000000000000000001' }
-    await client.createLimitOrder(limit({ rejectMarketable: true }))
-    await client.createLimitOrder(limit({ side: 'SELL', rejectMarketable: true }))
-    assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 2)
-    state.quote = { bidPrice: '3.00000000000000000001', askPrice: '2.99999999999999999999' }
-    await assert.rejects(client.createLimitOrder(limit({ rejectMarketable: true })), /askPrice/)
-    await assert.rejects(client.createLimitOrder(limit({ side: 'SELL', rejectMarketable: true })), /askPrice/)
-    assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 2)
+    await assert.rejects(client.createLimitOrder(limit({ rejectMarketable: true })), /rejectMarketable/)
+    await assert.rejects(client.createLimitOrder(limit({ side: 'SELL', rejectMarketable: true })), /rejectMarketable/)
+    assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 0)
   })
 
   check('rejectMarketable fails before submission for unavailable, invalid or failed quotes', async ({ client, calls, state }) => {
@@ -1204,9 +1200,9 @@ for (const Client of [NodeClient, GasClient]) {
       }
       await assert.rejects(client[method]({ ...params, maxSpreadPercent: 0.0999 }), error =>
         error instanceof RangeError && /maxSpreadPercent/.test(error.message) && error.clientOrderId === undefined)
-      state.quote.askPrice = '100.050000000000000001'
+      state.quote.askPrice = '100.06'
       await assert.rejects(client[method]({ ...params, maxSpreadPercent: 0.1 }), /maxSpreadPercent/)
-      state.quote.askPrice = '100.049999999999999999'
+      state.quote.askPrice = '100.04'
       await client[method]({ ...params, maxSpreadPercent: 0.1 })
     }
     assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 12)
@@ -1214,13 +1210,13 @@ for (const Client of [NodeClient, GasClient]) {
     assert.ok(calls.every(call => call.payload.maxSpreadPercent === undefined))
   })
 
-  check('maxSpreadPercent accepts tiny positive limits and compares sub-number-precision differences', async ({ client, calls, state }) => {
+  check('maxSpreadPercent accepts tiny positive limits and compares converted prices', async ({ client, calls, state }) => {
     for (const [method, params] of placementOrders) {
       state.quote = { bidPrice: '100', askPrice: '100' }
       await client[method]({ ...params, maxSpreadPercent: 1e-20 })
-      state.quote.askPrice = '100.000000000000000001'
+      state.quote.askPrice = '100.01'
       await assert.rejects(client[method]({ ...params, maxSpreadPercent: 1e-20 }), /maxSpreadPercent/)
-      await client[method]({ ...params, maxSpreadPercent: 1e-18 })
+      await client[method]({ ...params, maxSpreadPercent: 0.02 })
     }
     assert.equal(calls.filter(call => call.path.endsWith('/place')).length, placementOrders.length * 2)
   })
@@ -1244,7 +1240,7 @@ for (const Client of [NodeClient, GasClient]) {
         const expectedRoutes = client.exchangeInfo ? ['quote', 'place'] : ['exchangeInfo', 'quote', 'place']
         await client[method]({ ...params, ...extra })
         assert.deepEqual(calls.slice(start).map(call => call.path.split('/').at(-1)), expectedRoutes)
-        state.quote.askPrice = '101.000000000000000001'
+        state.quote.askPrice = '101.01'
         await assert.rejects(client[method]({ ...params, ...extra }), error =>
           error instanceof RangeError && /maxSpreadPercent.*2%/.test(error.message) && error.clientOrderId === undefined)
       }
@@ -2222,7 +2218,7 @@ for (const Client of [NodeClient, GasClient]) {
     state.handler = call => call.path.endsWith('/quote') ? { httpStatus: 503, rawBody: 'unavailable' } : undefined
     await assert.rejects(client.getPortfolio(), /503/)
     state.handler = call => call.path.endsWith('/quote') ? { bidPrice: '1' + '0'.repeat(310) } : undefined
-    await assert.rejects(client.getPortfolio(), /representable numeric range/)
+    assert.equal((await client.getPortfolio()).positions.AAPL.quote, null)
   })
 
   check('mismatched quote symbols block market SELLs and leave portfolio positions unpriced', async ({ client, state, calls }) => {
@@ -2253,7 +2249,20 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(orders[0].payload.quantity, '10')
   })
 
-  check('existing quote and symbol APIs retain successful empty/raw behavior', async ({ client, state }) => {
+  check('quote prices are numbers and other quote fields are preserved', async ({ client, state }) => {
+    state.quote = { symbol: 'AAPL', bidPrice: '123.40', askPrice: '123.45', bidSize: '2', extra: true }
+    assert.deepEqual(await client.getQuote('AAPL'),
+      { symbol: 'AAPL', bidPrice: 123.4, askPrice: 123.45, bidSize: '2', extra: true })
+    state.quote = { bidPrice: 'bad', askPrice: null }
+    const invalid = await client.getQuote('AAPL')
+    assert.ok(Number.isNaN(invalid.bidPrice))
+    assert.equal(invalid.askPrice, null)
+    state.quote = { bidPrice: ' 3.00 ', askPrice: '1e2' }
+    const malformed = await client.getQuote('AAPL')
+    assert.ok(Number.isNaN(malformed.bidPrice))
+    assert.ok(Number.isNaN(malformed.askPrice))
+    state.quote = { symbol: 'AAPL' }
+    assert.deepEqual(await client.getQuote('AAPL'), { symbol: 'AAPL' })
     state.quote = null
     assert.equal(await client.getQuote('AAPL'), null)
     assert.deepEqual(await client.getSymbolInfo('AAPL'), rules())

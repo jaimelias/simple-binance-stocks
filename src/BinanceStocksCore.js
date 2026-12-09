@@ -51,7 +51,15 @@ export default class BinanceStocksCore {
   }
 
   async getQuote(symbol) {
-    return this.apiClient('quote', { symbol })
+    const quote = await this.apiClient('quote', { symbol })
+    if (quote === null || typeof quote !== 'object' || Array.isArray(quote)) return quote
+    const result = { ...quote }
+    for (const field of ['bidPrice', 'askPrice']) {
+      if (typeof result[field] === 'string') {
+        result[field] = /^\d+(?:\.\d+)?$/.test(result[field]) ? Number(result[field]) : NaN
+      }
+    }
+    return result
   }
 
   async getExchangeInfo() {
