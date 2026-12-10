@@ -2032,19 +2032,37 @@ for (const Client of [NodeClient, GasClient]) {
   check('funding uses its POST route and exact free plus locked balance', async ({ client, calls, state }) => {
     state.funding = [{ asset: 'BTC', free: '1' }, { asset: 'USDC', free: '0.1', locked: '0.2', freeze: '9', withdrawing: '8' }]
     assert.deepEqual(await client.getFundingWallet({ recvWindow: 9999 }),
-      { USDC: { free: '0.1', locked: '0.2', freeze: '9', withdrawing: '8', amount: '0.3' } })
+      { USDC: { free: 0.1, locked: 0.2, freeze: 9, withdrawing: 8, amount: 0.3 } })
     assert.equal(calls[0].path, '/sapi/v1/asset/get-funding-asset')
     assert.equal(calls[0].method, 'POST')
     assert.equal(calls[0].payload.asset, 'USDC')
     assert.equal(calls[0].payload.recvWindow, '9999')
+    const portfolio = await client.getPortfolio()
+    assert.equal(portfolio.cash.USDC.amount, 0.3)
+    assert.equal(portfolio.totals.totalUsd, 0.3)
+    assert.equal(portfolio.cash.USDC.weight, 1)
     state.funding = []
-    assert.deepEqual(await client.getFundingWallet(), { USDC: { free: '0', locked: '0', freeze: '0', withdrawing: '0', amount: '0' } })
+    assert.deepEqual(await client.getFundingWallet(), { USDC: { free: 0, locked: 0, freeze: 0, withdrawing: 0, amount: 0 } })
     for (const response of [{}, [null], [{ asset: 'USDC', free: '1' }],
       [{ asset: 'USDC', free: '-1', locked: '0', freeze: '0', withdrawing: '0' }],
       [{ asset: 'USDC', free: '1', locked: 0, freeze: '0', withdrawing: '0' }],
       [{ asset: 'USDC' }, { asset: 'USDC' }]]) {
       state.funding = response
       await assert.rejects(client.getFundingWallet())
+    }
+  })
+
+  check('funding rejects values outside the numeric range and portfolio validates its cash input', async ({ client, state }) => {
+    const huge = '1' + '0'.repeat(308)
+    const tiny = '0.' + '0'.repeat(400) + '1'
+    for (const [free, locked, freeze] of [[huge, huge, '0'], ['0', '0', huge + '0'], ['0', '0', tiny]]) {
+      state.funding = [{ asset: 'USDC', free, locked, freeze, withdrawing: '0' }]
+      await assert.rejects(client.getFundingWallet(), /representable numeric range/)
+      await assert.rejects(client.getPortfolio(), /representable numeric range/)
+    }
+    for (const amount of ['1', null, -1, NaN, Infinity]) {
+      client.getFundingWallet = async () => ({ USDC: { amount } })
+      await assert.rejects(client.getPortfolio(), /cash.amount/)
     }
   })
 

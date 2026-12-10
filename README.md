@@ -350,18 +350,18 @@ If total sells exceed total buys, the selected trade window cannot establish a n
 
 `getFundingWallet({ recvWindow } = {})`
 
-Calls the signed Funding Wallet endpoint `POST /sapi/v1/asset/get-funding-asset` with `asset: 'USDC'`. This read operation is the library's explicit exception to the `/sapi/v1/equity/` route prefix. It validates the USDC decimal-string fields and computes `amount = free + locked` exactly. `freeze` and `withdrawing` are returned separately. No USDC record produces five zero strings; malformed USDC records are rejected.
+Calls the signed Funding Wallet endpoint `POST /sapi/v1/asset/get-funding-asset` with `asset: 'USDC'`. This read operation is the library's explicit exception to the `/sapi/v1/equity/` route prefix. It validates Binance's USDC decimal-string fields and computes `amount = free + locked` with decimal arithmetic before converting all five output fields to JavaScript numbers. `freeze` and `withdrawing` are returned separately. No USDC record produces five numeric zeros; malformed USDC records and values that overflow or underflow to zero are rejected. Number conversion can lose decimal precision, and JavaScript arithmetic on the returned values can introduce rounding.
 
 ```js
 const funding = await client.getFundingWallet()
-// { USDC: { free: '5900', locked: '5', freeze: '0', withdrawing: '0', amount: '5905' } }
+// { USDC: { free: 5900, locked: 5, freeze: 0, withdrawing: 0, amount: 5905 } }
 ```
 
 `amount` includes locked funds and is not all spendable cash. This method does not substitute the Spot Wallet for the Funding Wallet.
 
 `getPortfolio({ startTime, endTime, recvWindow } = {})`
 
-Combines the same equity reconstruction and bid-based PnL calculation as `getEquityWallet()` with the current Funding Wallet. It fetches history once and one current quote per nonzero estimated position, sharing each quote between valuation and PnL. History options select fills, not historical prices or a historical funding balance. Positions are valued at positive bids; cash uses free + locked and the explicit USDC/USD reporting assumption of 1. Calculations use decimal arithmetic, with cost and percentage division rounded as described above, before conversion to finite JavaScript numbers; overflow and nonzero underflow are rejected. Numeric conversion may lose decimal precision. Each position also has `amountExact`, the unbuffered reconstructed quantity as a decimal string, for exact share caps in SELL calls. The numeric `amount` and all cost, valuation, and PnL calculations remain unchanged. Weights are rounded to four decimal places with half-up ties and may not sum to exactly one.
+Combines the same equity reconstruction and bid-based PnL calculation as `getEquityWallet()` with the current Funding Wallet. It fetches history once and one current quote per nonzero estimated position, sharing each quote between valuation and PnL. History options select fills, not historical prices or a historical funding balance. Positions are valued at positive bids; cash uses the Funding Wallet's numeric `amount` and the explicit USDC/USD reporting assumption of 1. Calculations use decimal arithmetic on the converted cash amount and quote prices, with cost and percentage division rounded as described above, before conversion to finite JavaScript numbers; overflow and nonzero underflow are rejected. Numeric conversion may lose decimal precision. Each position also has `amountExact`, the unbuffered reconstructed quantity as a decimal string, for exact share caps in SELL calls. Weights are rounded to four decimal places with half-up ties and may not sum to exactly one.
 
 Each position includes numeric `costBasisUsd`, `unrealizedPnlUsd`, and `unrealizedPnlPercent`, or `null` when unavailable. Global `totals.unrealizedPnlUsd` is the sum of open-position PnL; `totals.unrealizedPnlPercent` divides that sum by the combined remaining cost basis and multiplies by 100. It is not an average of position percentages, and cash is excluded. If any position lacks a valid bid or known cost basis, both global PnL fields are `null`, while other available position results are retained.
 

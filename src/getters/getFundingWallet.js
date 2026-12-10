@@ -1,4 +1,4 @@
-import { publicOptions, decimalValue } from '../utilities/publicInputs.js'
+import { publicOptions, decimalValue, reportNumber } from '../utilities/publicInputs.js'
 import { fundingWallet } from '../utilities/endpointAsserts.js'
 
 /** Read USDC funding balances; amount includes both free and locked funds. */
@@ -17,8 +17,8 @@ export const getFundingWallet = async (main, options = {}) => {
   const result = {}
   for (const field of ['free', 'locked', 'freeze', 'withdrawing']) {
     parsed[field] = decimalValue(record[field], `funding.${field}`, { positive: false, stringOnly: true })
-    result[field] = record[field]
+    result[field] = reportNumber(parsed[field])
   }
-  result.amount = parsed.free.plus(parsed.locked).toString()
+  result.amount = reportNumber(parsed.free.plus(parsed.locked))
   return { USDC: result }
 }

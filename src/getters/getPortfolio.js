@@ -21,7 +21,8 @@ export const getPortfolio = async (main, options = {}) => {
   tradeHistory(window)
   const equity = await getEquitySnapshot(main, window)
   const funding = await main.getFundingWallet({ recvWindow: window.recvWindow })
-  const cashValue = decimalValue(funding.USDC.amount, 'cash.amount', { positive: false, stringOnly: true })
+  if (typeof funding?.USDC?.amount !== 'number') throw new TypeError('cash.amount must be a number')
+  const cashValue = decimalValue(funding.USDC.amount, 'cash.amount', { positive: false })
   const cashNumber = reportNumber(cashValue)
   const cash = { USDC: { amount: cashNumber, quote: 1, usd: cashNumber, weight: null } }
   const positions = {}

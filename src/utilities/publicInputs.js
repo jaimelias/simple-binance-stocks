@@ -55,7 +55,7 @@ export const validateMaxSpreadPercent = (value) => {
 export const reportNumber = (value) => {
   const number = Number(value.toString())
   if (!Number.isFinite(number) || (number === 0 && !value.isZero())) {
-    throw new RangeError('Portfolio value is outside the representable numeric range')
+    throw new RangeError('Value is outside the representable numeric range')
   }
   return number
 }
