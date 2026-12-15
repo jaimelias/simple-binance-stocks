@@ -1,5 +1,5 @@
 import * as endpointAsserts from './endpointAsserts.js'
-import { decimalValue, normalizeSymbol, publicOptions, validateMaxSpreadPercent } from './publicInputs.js'
+import { decimalValue, normalizeSymbol, publicOptions, quotePrice, validateMaxSpreadPercent } from './publicInputs.js'
 import { logError } from './logError.js'
 import { prepareAutomaticSellQuantity, prepareSellQuantity, validateBufferSteps } from './prepareSellQuantity.js'
 
@@ -136,9 +136,8 @@ export const validateOrderRules = (payload, rules, estimatedNotional) => {
 }
 
 /** Check the opposing quote with exact decimals; this cannot guarantee a resting order. */
-const assertNonMarketable = (payload, quote) => {
+const assertNonMarketable = (payload, reference) => {
   const field = payload.side === 'BUY' ? 'askPrice' : 'bidPrice'
-  const reference = decimalValue(quote?.[field], `quote.${field}`)
   const price = decimalValue(payload.price, 'price')
   const marketable = payload.side === 'BUY' ? price.gte(reference) : price.lte(reference)
   if (marketable) {
@@ -147,9 +146,7 @@ const assertNonMarketable = (payload, quote) => {
 }
 
 /** Compare midpoint spread percentages without rounding or division. */
-const assertMaxSpread = (quote, maxSpreadPercent) => {
-  const bid = decimalValue(quote?.bidPrice, 'quote.bidPrice')
-  const ask = decimalValue(quote?.askPrice, 'quote.askPrice')
+const assertMaxSpread = (bid, ask, maxSpreadPercent) => {
   if (ask.lt(bid)) throw new RangeError('quote.askPrice must be greater than or equal to quote.bidPrice')
   if (ask.minus(bid).times(200).gt(ask.plus(bid).times(maxSpreadPercent))) {
     throw new RangeError(`maxSpreadPercent: quote spread exceeds ${maxSpreadPercent}% (bid ${bid}, ask ${ask})`)
@@ -162,18 +159,21 @@ const prepareOrder = async (main, payload, rules,
   endpointAsserts.placeOrder(payload)
   validateOrderRules(payload, rules, estimatedNotional)
   if (quote === undefined) quote = await main.getQuote(payload.symbol)
+  let bid
   try {
     if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== payload.symbol) {
       throw new TypeError('quote.symbol does not match the order symbol')
     }
-    assertMaxSpread(quote, maxSpreadPercent)
-    if (rejectMarketable) assertNonMarketable(payload, quote)
+    bid = quotePrice(quote, 'bidPrice')
+    const ask = quotePrice(quote, 'askPrice')
+    assertMaxSpread(bid, ask, maxSpreadPercent)
+    if (rejectMarketable) assertNonMarketable(payload, payload.side === 'BUY' ? ask : bid)
   } catch (error) {
     await logError(main, error)
     throw error
   }
   if (estimateMarketSellNotional) {
-    validateOrderRules(payload, rules, decimalValue(payload.quantity, 'quantity').times(quote.bidPrice))
+    validateOrderRules(payload, rules, decimalValue(payload.quantity, 'quantity').times(bid))
   }
   if (payload.clientOrderId === undefined) payload.clientOrderId = main.createClientOrderId()
   endpointAsserts.placeOrder(payload)

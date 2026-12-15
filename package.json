@@ -1,13 +1,21 @@
 {
   "name": "simple-binance-stocks",
-  "version": "2.0.18",
-  "description": "USDC-based Binance Stocks REST library for Node.js and Google Apps Script",
+  "version": "3.0.0",
+  "description": "USDC-based Binance Stocks REST client for Cloudflare Workers, Node.js and Google Apps Script",
   "type": "module",
   "main": "./src/BinanceStocksNode.js",
+  "files": [
+    "src/**/*.js",
+    "dist/BinanceStocksGas.min.js",
+    "docs/MIGRATION.md",
+    "docs/schema.yaml"
+  ],
   "scripts": {
     "build": "webpack",
-    "test": "node test/test.js",
+    "test": "npm run test:offline",
     "test:offline": "node --test test/*.test.js",
+    "test:live": "node scripts/refreshExchangeInfo.js",
+    "benchmark": "node scripts/benchmark.js",
     "start-local-proxy": "cd ../binance-proxy && deno task start",
     "prepack": "npm run build"
   },

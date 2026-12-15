@@ -59,3 +59,11 @@ export const reportNumber = (value) => {
   }
   return number
 }
+
+/** Validate a wire price without rounding its significant digits before sizing or valuation. */
+export const quotePrice = (quote, field) => {
+  const decimal = decimalValue(quote?.[field], 'quote.' + field, { stringOnly: true })
+  // Preserve the range guard for overflow and positive prices that would underflow to zero.
+  reportNumber(decimal)
+  return decimal
+}

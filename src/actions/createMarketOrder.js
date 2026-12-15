@@ -1,4 +1,4 @@
-import { publicOptions, orderAmount, decimalValue, normalizeSymbol, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
+import { publicOptions, orderAmount, decimalValue, normalizeSymbol, quotePrice, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
 import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
 import { placementFields, placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
 import { logError } from '../utilities/logError.js'
@@ -24,7 +24,7 @@ export const createMarketOrder = async (main, options) => {
       if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== payload.symbol) {
         throw new TypeError('quote.symbol does not match the order symbol')
       }
-      bid = decimalValue(quote?.bidPrice, 'quote.bidPrice')
+      bid = quotePrice(quote, 'bidPrice')
     } catch (error) {
       await logError(main, error)
       throw error

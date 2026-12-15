@@ -1,6 +1,5 @@
 import Decimal from '../utilities/decimal.js'
-import { publicOptions, normalizeSymbol, decimalValue } from '../utilities/publicInputs.js'
-import { tradeHistory } from '../utilities/endpointAsserts.js'
+import { publicOptions, normalizeSymbol, decimalValue, quotePrice } from '../utilities/publicInputs.js'
 import { unrealizedPnl } from '../utilities/unrealizedPnl.js'
 
 /** Compare complete JSON rows independently of object property order. */
@@ -37,13 +36,42 @@ const remainingCost = fills => {
   return { cost, positionOpenedAt }
 }
 
-/** Internal shared snapshot: complete fill history, remaining basis, and one bid per position. */
-export const getEquitySnapshot = async (main, options = {}) => {
+/** Drain one bounded group before propagating the first transport error in symbol order. */
+const readQuotes = async (main, symbols) => {
+  if (symbols.length === 1) return [await main.getQuote(symbols[0])]
+  if (main.fetchValuationQuotes) return main.fetchValuationQuotes(symbols)
+  const results = await Promise.allSettled(symbols.map(symbol => main.getQuote(symbol)))
+  return results.map(result => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
+}
+
+/** Price only nonzero positions from a completely validated history, without reusing any quotes. */
+const valuePositions = async (main, positions) => {
+  const symbols = [...positions.keys()]
+  for (let first = 0; first < symbols.length; first += main.quoteConcurrency) {
+    const batch = symbols.slice(first, first + main.quoteConcurrency)
+    const quotes = await readQuotes(main, batch)
+    for (const [index, symbol] of batch.entries()) {
+      const quote = quotes[index]
+      const position = positions.get(symbol)
+      try {
+        if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== symbol) continue
+        position.bid = quotePrice(quote, 'bidPrice')
+      } catch {
+        // A successful response without a matching positive bid leaves this position unpriced.
+        continue
+      }
+      position.value = position.amount.times(position.bid)
+    }
+  }
+}
+
+/** Reconstruct holdings once with a fixed cutoff. History pages must remain sequential. */
+export const getEquitySnapshot = async (main, options, includeQuotes = true) => {
   const now = Date.now()
-  const input = publicOptions(options, ['startTime', 'endTime', 'recvWindow'])
-  const window = { startTime: 0, ...input }
-  if (window.endTime === undefined) window.endTime = now
-  tradeHistory(window)
+  const window = { startTime: 0, endTime: now, ...options }
   const executions = new Map()
   const totals = new Map()
   let expectedTotal
@@ -71,12 +99,14 @@ export const getEquitySnapshot = async (main, options = {}) => {
       if (!Number.isSafeInteger(row.executionAt) || row.executionAt < 0) {
         throw new TypeError('trade.executionAt must be a nonnegative safe integer')
       }
-      const fingerprint = canonicalRow(row)
       if (executions.has(row.executionId)) {
-        if (executions.get(row.executionId) !== fingerprint) throw new Error('Conflicting rows for the same executionId')
+        // Unique fills need no sorted serialization. Compare the entire row only on a repeated ID.
+        if (canonicalRow(executions.get(row.executionId)) !== canonicalRow(row)) {
+          throw new Error('Conflicting rows for the same executionId')
+        }
         continue
       }
-      executions.set(row.executionId, fingerprint)
+      executions.set(row.executionId, row)
       const balance = totals.get(symbol) ?? { BUY: new Decimal('0'), SELL: new Decimal('0'), fills: [] }
       balance[row.side] = balance[row.side].plus(quantity)
       balance.fills.push({ quantity, price, side: row.side, executionAt: row.executionAt })
@@ -104,24 +134,15 @@ export const getEquitySnapshot = async (main, options = {}) => {
       positions.set(symbol, { amount, costBasis: cost, positionOpenedAt, positionOpenedDaysAgo, bid: null, value: null })
     }
   }
-  for (const [symbol, position] of positions) {
-    const quote = await main.getQuote(symbol)
-    try {
-      if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== symbol) {
-        throw new TypeError('quote.symbol does not match the position symbol')
-      }
-      position.bid = decimalValue(quote?.bidPrice, 'quote.bidPrice')
-      position.value = position.amount.times(position.bid)
-    } catch {
-      // A successful response without a matching positive bid leaves this position unpriced.
-    }
-  }
+  if (includeQuotes && positions.size) await valuePositions(main, positions)
   return positions
 }
 
-/** Return estimated holdings and current bid-based PnL as decimal strings. */
+/** Return decimal strings and optional bid-based PnL. History-only reads leave both PnL fields null. */
 export const getEquityWallet = async (main, options = {}) => {
-  const positions = await getEquitySnapshot(main, options)
+  const { includeQuotes = true, ...window } = publicOptions(options, ['startTime', 'endTime', 'recvWindow', 'includeQuotes'])
+  if (typeof includeQuotes !== 'boolean') throw new TypeError('includeQuotes must be a boolean')
+  const positions = await getEquitySnapshot(main, window, includeQuotes)
   const wallet = {}
   for (const [symbol, position] of positions) {
     wallet[symbol] = {

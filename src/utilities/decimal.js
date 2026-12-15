@@ -81,7 +81,6 @@ const parts = (digits, scale) => {
 }
 
 const parse = (value) => {
-  if (value instanceof Decimal) return { digits: value.digits, scale: value.scale };
   if (typeof value !== 'number' && typeof value !== 'string') {
     throw new TypeError('Decimal value must be a finite number or plain decimal string');
   }
@@ -115,6 +114,8 @@ const aligned = (left, right) => {
 
 export default class Decimal {
   constructor(value) {
+    // All Decimal instances are immutable. Reuse operands in repeated arithmetic.
+    if (value instanceof Decimal) return value;
     Object.assign(this, parse(value));
     Object.freeze(this);
   }

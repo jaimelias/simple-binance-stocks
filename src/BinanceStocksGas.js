@@ -1,14 +1,13 @@
-import BinanceStocksCore from "./BinanceStocksCore.js";
-import { gasApiClient } from "./gas/gasApiClient.js";
-import { createClientOrderId } from "./gas/gasOrderId.js";
+import BinanceStocksCore from './BinanceStocksCore.js'
+import { apiClient } from './utilities/rest.js'
+import { gasFetch, gasValuationQuotes } from './gas/gasFetch.js'
+import { createClientOrderId } from './gas/gasOrderId.js'
 
 export default class BinanceStocks extends BinanceStocksCore {
+  createClientOrderId() { return createClientOrderId() }
 
-    /** Supply a runtime UUID to the shared placement implementation. */
-    createClientOrderId() { return createClientOrderId(); }
+  apiClient(key, payload = {}) { return apiClient(this, key, payload, gasFetch) }
 
-    async apiClient(key, payload = {}) {
-
-        return gasApiClient(this, key, payload);
-    }
+  /** Use the native batch transport for a bounded group of valuation quotes. */
+  fetchValuationQuotes(symbols) { return gasValuationQuotes(this, symbols) }
 }

@@ -1,10 +1,8 @@
 import { publicOptions, decimalValue, reportNumber } from '../utilities/publicInputs.js'
-import { fundingWallet } from '../utilities/endpointAsserts.js'
 
-/** Read USDC funding balances; amount includes both free and locked funds. */
-export const getFundingWallet = async (main, options = {}) => {
+/** Keep the exact total for portfolio calculations alongside the one numeric funding report. */
+export const getFundingSnapshot = async (main, options = {}) => {
   const payload = { ...publicOptions(options, ['recvWindow']), asset: 'USDC' }
-  fundingWallet(payload)
   const response = await main.apiClient('fundingWallet', payload)
   if (!Array.isArray(response) || response.some(row => !row || typeof row !== 'object' ||
       Array.isArray(row) || typeof row.asset !== 'string' || !row.asset.trim())) {
@@ -19,6 +17,13 @@ export const getFundingWallet = async (main, options = {}) => {
     parsed[field] = decimalValue(record[field], `funding.${field}`, { positive: false, stringOnly: true })
     result[field] = reportNumber(parsed[field])
   }
-  result.amount = reportNumber(parsed.free.plus(parsed.locked))
-  return { USDC: result }
+  const amount = parsed.free.plus(parsed.locked)
+  result.amount = reportNumber(amount)
+  return { amount, balances: result }
+}
+
+/** Return current numeric free, locked, frozen and withdrawing USDC plus free + locked. */
+export const getFundingWallet = async (main, options) => {
+  const { balances } = await getFundingSnapshot(main, options)
+  return { USDC: balances }
 }

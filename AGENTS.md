@@ -1,10 +1,11 @@
 # AGENTS.md
 
-`simple-binance-stocks` is an easy-to-use JavaScript library for trading Binance Stocks and ETFs for Node.js and GAS (Google Apps Script).
+`simple-binance-stocks` is the shared Binance Stocks and ETF client for Cloudflare Workers, Node.js and Google Apps Script (GAS).
 
 ## Product and API contract
 - Use Binance Stocks REST routes under `/sapi/v1/equity/`.
 - Use USDC as the library's quote and funding asset.
+- The Funding Wallet read uses `POST /sapi/v1/asset/get-funding-asset`. Keep the current free and locked balance separate. Portfolio reports must fetch funding once after successful equity valuation.
 - Send `X-MBX-APIKEY` for every REST endpoint currently exposed by this library. Sign `TRADE` and `USER_DATA` requests; `MARKET_DATA` and `USER_STREAM` requests do not require a signature.
 - Cache exchange info for each client instance without expiration. Deduplicate concurrent initial lookups, freeze the response and nested data, and allow a later lookup to retry after an initial failure. Validate each order against cached symbol rules and obtain a separate current spread-check quote; create a new client to fetch another rule snapshot.
 
@@ -18,19 +19,24 @@
 - Preserve exact `placeOrder` quantities when no policy or sizing options apply. `quantityMode: 'EXACT'` must never resize or buffer and rejects sizing options; use it for already-finalized intents. All placement paths accept an optional `beforeSubmit(finalOrder)` function, awaited after final sizing, validation, and client order ID assignment and before the single submission. Pass a frozen final snapshot with `quantityMode: 'EXACT'` and without adjustment options; callback failure must prevent submission and preserve the original error and reconciliation ID. Persist this marker with immutable intents to prevent a second automatic buffer.
 - Keep reconstructed wallet and portfolio amounts, cost basis, and PnL unbuffered. Portfolio positions expose the exact decimal-string estimate as `amountExact` alongside numeric `amount`; use the exact field for share caps.
 
+## Snapshots and precision
+
+- Preserve the original decimal price strings in `getQuote`. Use validated exact decimals for spread, marketability, sizing, cost, cash sums and valuations. Convert to numbers only for range checks and reporting. See [the public contract](README.md#wallets-and-portfolio) and [migration notes](docs/MIGRATION.md).
+- Validate every history page in order with the same end time before starting independent valuation quotes. Bound each snapshot to `quoteConcurrency` (default 2, range 1–4). Use `fetchAll` for GAS batches and wait for the whole group before advancing in Workers and Node. Do not cache balances, fills or quotes. Stop on transport errors without a retry.
+- Only an explicit `getEquityWallet({ includeQuotes: false })` skips valuation. Keep portfolio reads and `sellPositions` fully priced where bids are available. Keep all submissions sequential and each order's fresh quote separate.
+
 ## Implementation boundaries
 
 - Implement only the current public API contract; remove superseded signatures and aliases.
 - Core abstract class available in `src/BinanceStocksCore.js`.
 - Node.js class available in `src/BinanceStocksNode.js`.
-- GAS class available in `src/BinanceStocksGas.js`. This class main purpose is to generate the GAS produciton build `dist/BinanceStocksGas.min.js`
-- It is not allowed to edit GAS produciton build, use command `npm run build` instead.
+- The GAS entry point is `src/BinanceStocksGas.js`. Generate `dist/BinanceStocksGas.min.js` with `npm run build`. Never edit the bundle manually.
 - `src/utilities/decimal.js` provides exact decimal operations without external dependencies.
 - GAS specific files are stored in `src/gas` folder.
 - Node.js specific files are stored in `src/node` folder.
-- Binance Stocks API validation rules in `src/utilities/endpointAsserts.js`.
+- Share request validation, encoding and response handling in `src/utilities/rest.js`. Preserve one-use order authorization in the common adapter. Endpoint validators live in `src/utilities/endpointAsserts.js`.
 - Binance Stocks API config rules in `src/utilities/endpointsMaster.js`.
-- Secrets `BINANCE_API_KEY`, `BINANCE_API_SECRET`, `BINANCE_PROXY` are available for `read-only` (GET) test operation. It is not allowed perform any modify or update operations (DELETE, POST, PUT). It is not allowed to shared or log these secrets.
+- Mock all HTTP and GAS services in tests. The optional live diagnostic permits only exchange-info GET requests. Never run live POST, PUT or DELETE requests, including the Funding Wallet POST, in verification. Never expose credentials or proxy secrets.
 
 ## Before Coding
 - Update implementations and all call sites directly to the current public API signature.
@@ -38,7 +44,8 @@
 - Prefer modern es6 optimized JS code with modern arrow functions.
 
 ## After Coding
-- If required, update the `README.md` treating it as the public API contract.
+- Maintain the public API in `README.md` and document breaking changes in `docs/MIGRATION.md`.
+- Run `npm test`, `npm run benchmark` for performance changes, `npm run build` and `npm pack --dry-run`. Check the package allowlist and keep credentials, local snapshots and worktrees out of the tarball.
 
 ## References
 

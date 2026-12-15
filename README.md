@@ -1,8 +1,10 @@
 # simple-binance-stocks
 
-JavaScript client for Binance Stocks and ETFs in Node.js, Cloudflare Workers, and Google Apps Script (GAS). Orders use USD prices and are funded in USDC. The shared API lives in `src/BinanceStocksCore.js`; the runtime classes handle HTTP, signatures, and client order IDs.
+JavaScript client for Binance Stocks and ETFs in Cloudflare Workers, Node.js and Google Apps Script (GAS). Orders use USD prices and USDC funding. Both runtimes share the same validation, sizing, decimal arithmetic and response handling.
 
-**Wallet and portfolio results are estimates.** Equity holdings are reconstructed from fills in a selected time window. Funding cash includes locked funds, and the report uses current bids and a USDC reporting value of USD 1. These results are not an authoritative holding statement, spendable balance, historical valuation, or guaranteed liquidation value.
+**Upgrading from 2.x?** Read the [3.0 migration guide](docs/MIGRATION.md) before relying on quote arithmetic or replacing a deployed GAS bundle.
+
+**Wallet and portfolio results are estimates.** Holdings come from trade fills in the requested window. Valuations use current bids and treat one USDC as USD 1. Only free USDC is spendable. Reconcile orders against their own execution records.
 
 ## Setup
 
@@ -25,7 +27,9 @@ const client = new BinanceStocks({
 })
 ```
 
-`baseUrl` defaults to `https://api.binance.com`. Keep credentials private. There is no constructor `recvWindow` option.
+`baseUrl` defaults to `https://api.binance.com`. Keep credentials private. Set `recvWindow` per authenticated call.
+
+`quoteConcurrency` sets the maximum number of position quotes in each valuation batch. It defaults to `2` and accepts integers from `1` through `4`. Choose `1` to serialize reads. See [snapshot request counts](#snapshot-requests-and-concurrency).
 
 `estimatedExitBuffer` defaults to `'0.00000001'` shares when omitted or `undefined`, enabling automatic fractional-exit buffering without extra configuration. Set it to `false` to disable the client policy, or supply a positive plain decimal string less than one share to choose another reserve. Numbers, objects, `null`, `true`, zero, signs, whitespace, and exponent notation are rejected. The client stores an enabled reserve as a canonical decimal string; a disabled reserve is stored as `undefined`. The reserve applies to every eligible symbol using that symbol's cached step size; no symbol list is required. By default, raw direct SELL quantities are treated as estimated exits. Use `quantityMode: 'EXACT'` for ordinary exact quantities and finalized intents.
 
@@ -33,23 +37,37 @@ const client = new BinanceStocks({
 
 For placement failures, `error.clientOrderId` is attached before logging; cancellation failures receive `error.orderId` before logging. The logger and caller receive the same error object. If that object cannot accept the identifier, such as a frozen error, the library preserves and logs it without adding the field. Quote failures before placement have no generated placement identifier. Async callbacks should settle promptly because the failing operation waits for them.
 
-For Cloudflare Workers, use the same package entry point. It uses native `fetch`, `TextEncoder`, and Web Crypto (`crypto.subtle` and `crypto.randomUUID()`), so the library does not require `nodejs_compat`. Store `BINANCE_API_KEY` and `BINANCE_API_SECRET` as Worker secrets and pass them from `env`. Call API methods inside a `fetch` or `scheduled` handler:
+Cloudflare Workers use the default entry point with native `fetch`, `TextEncoder` and Web Crypto. Store credentials as Worker secrets. Create one client per invocation so lookups share rules while each run gets its own snapshot. Keep account data inside an authenticated application.
 
 ```js
 import BinanceStocks from 'simple-binance-stocks'
 
 export default {
-  async fetch(request, env) {
+  async scheduled(event, env) {
     const client = new BinanceStocks({
       API_KEY: env.BINANCE_API_KEY,
       API_SECRET: env.BINANCE_API_SECRET
     })
-    return Response.json(await client.getPortfolio())
+    const portfolio = await client.getPortfolio()
+    // Pass this snapshot to your application's reporting or planning code.
   }
 }
 ```
 
-For GAS, run `npm install` and `npm run build` from a repository checkout, then load the generated `dist/BinanceStocksGas.min.js` in your Apps Script project. It exposes `BinanceStocks`; instantiate it with the same options, obtaining secrets from your chosen GAS secret storage. Use `await` in an async entry function. All thirteen trading, history, wallet, and portfolio methods return Promises in both runtimes. GAS uses `UrlFetchApp` and `Utilities` internally.
+For Google Apps Script, load `dist/BinanceStocksGas.min.js` from the package in a V8 project. A source checkout can generate the same bundle with `npm run build`. The exposed `BinanceStocks` class uses `Utilities` for signing and `UrlFetchApp` for HTTP. Call instance methods with `await` from an async entry function.
+
+```js
+async function readHoldings() {
+  const config = PropertiesService.getScriptProperties()
+  const client = new BinanceStocks({
+    API_KEY: config.getProperty('BINANCE_API_KEY'),
+    API_SECRET: config.getProperty('BINANCE_API_SECRET'),
+    quoteConcurrency: 2
+  })
+  const wallet = await client.getEquityWallet({ includeQuotes: false })
+  return Object.entries(wallet).map(([symbol, position]) => [symbol, position.amount])
+}
+```
 
 Instance methods use standard class receiver binding. Call them on the client instance, or bind them when passing them as callbacks, for example `client.getQuote.bind(client)`.
 
@@ -59,12 +77,12 @@ Every endpoint receives `X-MBX-APIKEY`. `TRADE` and `USER_DATA` requests receive
 
 | Method | Result |
 | --- | --- |
-| `getQuote(symbol)` | Promise of a quote response, or `null` for a successful empty response. `bidPrice` and `askPrice` are JavaScript numbers when provided as decimal strings; other fields are preserved. |
+| `getQuote(symbol)` | Promise of the raw quote. Prices retain their original decimal strings and trailing zeros. An empty success returns `null`. |
 | `getExchangeInfo()` | Promise of the exchange-info response, including `timezone` and `symbols`, cached for the client instance. The response and nested data are frozen. |
 | `getSymbolInfo(symbol)` | Promise of the matching frozen rule object from the client's exchange-info cache, or `undefined` if absent. Matching is case sensitive. |
 | `BinanceStocks.getNyMarketSession(date = new Date())` | Static method returning a synchronous session object for the supplied date; contract below. |
 
-Quote prices use JavaScript number precision and do not retain trailing zeros. Malformed price strings become `NaN`; missing, null, and non-string fields are preserved. Order validation rejects invalid or nonpositive prices, and wallet and portfolio valuation treats an invalid bid as unavailable. Price-based calculations use the decimal representation of the converted number, so precision beyond JavaScript's numeric range can be lost.
+A [Binance quote](https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data#latest-quote-market_data) can contain `{ symbol: 'AAPL', bidPrice: '180.50', askPrice: '180.52', bidSize: 100, askSize: 200 }`. The getter preserves omitted, null and malformed fields for inspection. Validate prices before using them. The SDK requires positive plain decimal strings within the supported numeric range for order checks. Invalid bids leave successful valuations unpriced.
 
 Call the market-data getters on the client instance and the session helper on the class:
 
@@ -73,7 +91,16 @@ const exchangeInfo = await client.getExchangeInfo()
 const session = BinanceStocks.getNyMarketSession(new Date())
 ```
 
-The first exchange-info lookup fetches and caches the response for that client. Concurrent initial lookups share one request, and a failed request leaves the next lookup free to retry. The cache has no expiration; create a new client to obtain another exchange-info snapshot. Order validation reuses this cache in both Node.js and GAS, while each order still obtains its own spread-check quote.
+The first `getExchangeInfo()` call preloads a deeply frozen response. Concurrent lookups share its pending request. A failed load leaves the next explicit call free to retry. Symbol lookups use a case-sensitive index over this snapshot. A new client obtains fresh rules. Every submission still fetches its own quote.
+
+When both independent reads are required, a Worker can overlap the metadata request with its portfolio read.
+
+```js
+const [portfolio] = await Promise.all([client.getPortfolio(), client.getExchangeInfo()])
+const rules = await client.getSymbolInfo('AAPL') // Already cached
+```
+
+An application that needs only portfolio data should skip the metadata request. In GAS the HTTP service is synchronous, so the SDK uses native batches for valuation reads.
 
 The session helper evaluates a supplied `Date`, defaulting to the current time. Calendar flags and session hours use `America/New_York`.
 
@@ -130,7 +157,7 @@ Options must be plain objects. Unsupported fields are rejected; fields with `und
 
 `tradingSession` is required: `RTH`, `EXTENDED`, or `24H`. Requested extended and overnight sessions must be supported by the symbol. Fractional LIMIT orders must have the applicable regular or extended fractional support. Fractional GTC requires EXTENDED or 24H. Binance remains authoritative for current session availability, price bands, account restrictions, and execution.
 
-Set the optional boolean `rejectMarketable: true` to check the same quote used by the required spread guard, after sizing and rule validation. BUY rejects when `entryPrice >= askPrice`; SELL rejects when `entryPrice <= bidPrice`. Comparisons use exact decimal arithmetic on the converted quote prices. A missing or invalid required quote price, a mismatched quote symbol when present, or a failed quote request also rejects the order before submission. The guard never adjusts price or quantity, retries, or sends `rejectMarketable` to Binance. Omission or `false` skips the marketability check. This option belongs to `createLimitOrder`; direct `placeOrder` and `createMarketOrder` do not accept it.
+Set `rejectMarketable: true` to compare the submitted LIMIT price to the original opposing quote with decimal arithmetic. A BUY rejects at or above the ask. A SELL rejects at or below the bid. This extra check shares the spread quote and leaves the calculated size and price unchanged. Only `createLimitOrder` accepts this boolean option. Omit it or use `false` to disable the extra check.
 
 This guard reduces accidental immediate executions but cannot guarantee a resting order. Binance documents quotes as potentially approximately five seconds old, and the market may move between checking and submission. The Stocks placement API does not document a post-only option. See [Latest Quote](https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/market-data#latest-quote-market_data) and [Place Equity Order](https://developers.binance.com/en/docs/catalog/advanced-trading-stocks-trading/api/rest-api/trade#place-equity-order-trade).
 
@@ -155,7 +182,9 @@ A BUY sends `amountInUSD` as decimal-string `notional`, without deriving quantit
 const ack = await client.createMarketOrder({ symbol: 'AAPL', amountInUSD: 100, maxSpreadPercent: 0.1 })
 ```
 
-`createLimitOrder`, `createMarketOrder`, `placeOrder`, and `sellPositions` always enforce `maxSpreadPercent`, default `2` (2%); `0.1` means 0.1%. Omission and `undefined` use the default. Zero, `null`, strings, `NaN`, infinities, and numbers outside `0 < maxSpreadPercent <= 2` are rejected. Before submission, reject when `200 × (askPrice − bidPrice) / (askPrice + bidPrice) > maxSpreadPercent`, using exact decimal arithmetic on the converted quote prices. Equality passes, including exactly 2% at the default. Missing, invalid, nonpositive or crossed prices, an invalid/mismatched quote symbol when present, or a failed quote request also reject. Each order uses one quote, shared with SELL sizing or LIMIT `rejectMarketable` checks. Quote validation failures reach `errorLogger` and reject without submission or automatic retry. The guard never changes sizing or prices or sends `maxSpreadPercent` to Binance. Raw `apiClient('placeOrder', ...)` calls are rejected; use a placement method. This checks the quoted spread, not quote age, market hours, available size, execution slippage or fair value.
+All placement paths enforce a midpoint spread limit, defaulting to 2%. The configurable `maxSpreadPercent` is a finite number greater than zero and at most 2. A value of `0.1` means 0.1%. The SDK rejects when `200 × (askPrice − bidPrice) > maxSpreadPercent × (askPrice + bidPrice)`. It compares the original decimals without division. Equality passes.
+
+Each order receives a new quote. The same response supports SELL sizing or LIMIT marketability checks. Missing, invalid, nonpositive or crossed prices, a mismatched symbol and request failures block submission. Quote validation failures reach `errorLogger`. The library never retries an order. Raw `apiClient('placeOrder', ...)` calls are rejected. The spread check cannot establish quote age, liquidity or execution price.
 
 The monetary helpers never send `amountInUSD` or `entryPrice` to Binance. Final spend or proceeds may differ because of rounding, a share cap or buffer, fees, and execution price. These helpers do not fetch the equity wallet to authorize a SELL; callers can supply its exact reconstructed quantity, or a portfolio position's `amountExact`, as `maxSellQuantity`. `sellPositions` obtains its position estimates from the wallet.
 
@@ -235,17 +264,17 @@ const limitAck = await client.createLimitOrder({
 
 Choose the MARKET or LIMIT example for the intended order; they are alternative flows. The cap is needed because converting a portfolio's USD value at a different order price can otherwise request more shares than its reconstructed quantity. A cap is an upper bound: it does not force an entire position to sell when the monetary target sizes a smaller order, and the client policy does not automatically buffer that smaller target. A supplied `bufferSteps` overrides the policy, including zero to disable the automatic reserve for that call.
 
-In the observed OKTA case, reconstructed holdings were `'27.44440023'`, the Binance App showed `'27.44440022'` available to sell, and the step was `'0.000000001'`. Rounding alone leaves `'27.44440023'`; one step leaves `'27.444400229'`. The default reserve of `'0.00000001'` computes ten steps and produces `'27.44440022'`. For a different step size in a new client's exchange-info snapshot, the SDK computes the smallest whole-step reserve at least as large as the default or chosen reserve instead of assuming ten steps.
+For example, an estimated `'27.44440023'` shares at a step of `'0.000000001'` uses ten steps for the default reserve and leaves `'27.44440022'` to submit. A different step size changes the number of steps.
 
-The reserve is a chosen conservative heuristic, not a balance-derived calculation or a proven universal bound. `.storage/exchangeInfo.json` contains symbol trading rules, not available-share balances or a documented maximum discrepancy; its observed tiny steps do not imply fractional permission. The SDK uses its client exchange-info cache for placement rules and does not load that saved file as runtime policy. Binance Stocks currently has no authoritative available-share balance endpoint. A cap or buffer uses an estimate and does not verify available shares, reserve them, or guarantee acceptance. Snapshot values such as MU's supplied `minQty` and SPCX's different `maxQty` are not universal trading rules.
+The reserve provides a sizing margin. It cannot verify or reserve available shares, or guarantee acceptance. Always read the symbol's actual minimums and trading permissions.
 
-`getEquityWallet()` and `getPortfolio()` retain unbuffered quantities, cost basis, and PnL. Use `getPortfolio().positions[symbol].amountExact` when passing an exact share cap; its numeric `amount` remains a reporting value.
+Use `portfolio.positions[symbol].amountExact` or `wallet[symbol].amount` for the unbuffered share cap. Both strings preserve precision beyond the range of a JavaScript number.
 
 ### Persisting the final order
 
 All placement methods, including `sellPositions`, accept `beforeSubmit(finalOrder)`. The SDK calls it once after sizing, final rule and quote checks, and client order ID assignment, then awaits successful completion before the single submission. `finalOrder` is a frozen snapshot of the submitted order fields plus the effective `maxSpreadPercent` and `quantityMode: 'EXACT'`. It excludes `bufferSteps`, `maxSellQuantity`, and `beforeSubmit`. Keep the `EXACT` marker when persisting or later passing the snapshot to `placeOrder`; it prevents a client reserve from buffering the final quantity a second time. This SDK marker is never sent to Binance. The placement method still returns Binance's raw acknowledgement.
 
-Persist immutable intents from this callback rather than saving a pre-adjustment quantity. In this example, `intentStore` is the application's durable storage adapter:
+Persist the frozen final order in the callback. In this example, `intentStore` is the application's durable storage adapter.
 
 ```js
 const ack = await client.placeOrder({
@@ -325,9 +354,29 @@ The request field is `current`; the response field is `page`. Both methods retur
 
 ## Wallets and portfolio
 
-`getEquityWallet({ startTime = 0, endTime = Date.now(), recvWindow } = {})`
+### Snapshot requests and concurrency
 
-Fetches all sequential trade-history pages with `size: 100`, without symbol or side filters, then one current quote per nonzero estimated position. The end time is captured once. Pagination metadata must match the requested page and size and a stable total; incomplete, repeated, nonadvancing, inconsistent, malformed, or failed pages reject the operation rather than return a partial estimate. Identical complete rows are deduplicated by `executionId`; conflicting rows sharing an ID are rejected. The final distinct execution count must equal the reported total, so duplicate rows cannot conceal missing fills. Each fill requires positive decimal-string `qty` and `price`, and a nonnegative safe integer `executionAt`. BUY and SELL totals are aggregated exactly before subtraction. Zero final holdings are omitted.
+The SDK validates every history page sequentially using a fixed cutoff and page size of 100. Once the history is complete, it requests one quote for each nonzero position. Workers and Node settle each group of requests concurrently. GAS uses [UrlFetchApp.fetchAll](https://developers.google.com/apps-script/reference/url-fetch/url-fetch-app#fetchallrequests) for groups of two or more and `fetch` for single requests. Results follow position order.
+
+For `P` history pages (at least one), `H` nonzero positions and concurrency `C`, successful reads cost the following.
+
+| Read | HTTP requests | Sequential waits |
+| --- | ---: | ---: |
+| `getEquityWallet({ includeQuotes: false })` | P | P |
+| `getEquityWallet()` | P + H | P + ceil(H / C) |
+| `getPortfolio()` | P + H + 1 | P + ceil(H / C) + 1 |
+
+Funding is the final request for a portfolio. A failed quote request, including a 429, stops later batches and funding. The SDK waits for the active batch and reports the first error in symbol order. It never replays a failed batch. A missing bid in a successful response has separate valuation rules below.
+
+Concurrency applies per snapshot. Each HTTP request still consumes its own quota. Coordinate concurrent clients and jobs within the available request budget. Quotes, orders, history and funding are never cached. An account can change between reads.
+
+### Equity wallet
+
+`getEquityWallet({ startTime = 0, endTime = Date.now(), recvWindow, includeQuotes = true } = {})`
+
+Set `includeQuotes: false` only when a consumer needs holdings and cost basis without current valuations. Both PnL fields then return `null`. All history validation still applies. `sellPositions` always uses the default quoted wallet.
+
+Each page must match the requested number and size and maintain a stable total. The SDK rejects incomplete, repeated, nonadvancing, inconsistent or malformed pages. It checks duplicate execution IDs against the complete fill row. Conflicting rows reject immediately and the final distinct ID count must equal the reported total. Each fill requires positive decimal strings for `qty` and `price` and a nonnegative safe integer `executionAt`. Exact BUY and SELL totals determine quantities. Zero holdings are omitted.
 
 Wallet amounts and monetary values are decimal strings when available. `costBasisUsd` is the remaining acquisition cost before fees, reconstructed using a moving weighted average after sorting fills by `executionAt`. BUY adds `qty × price`; SELL removes the proportional cost of the sold shares, without subtracting sale proceeds. Closing a position resets its cost basis before any later purchases. Proportional cost reductions and PnL percentages use half-up decimal division to 24 decimal places, extended for tiny quotients to retain at least 24 significant digits; amounts remain exact.
 
@@ -348,20 +397,33 @@ const equity = await client.getEquityWallet()
 
 If total sells exceed total buys, the selected trade window cannot establish a nonnegative estimate and the method rejects. This does not imply the account balance is invalid. If the final amount is positive but chronological sells exceed the holdings established so far, or BUY and SELL fills share an execution timestamp without a documented ordering, the amount is retained while `costBasisUsd` and both PnL fields are `null`. Fills omit pre-window holdings, transfers, tokenized mint/redeem activity, settlement, corporate actions, and other adjustments. Even a window beginning at zero is only an estimate. Large histories may exceed API or runtime limits; there is no cache, cooldown, or pagination resume facility.
 
+### Funding wallet
+
 `getFundingWallet({ recvWindow } = {})`
 
-Calls the signed Funding Wallet endpoint `POST /sapi/v1/asset/get-funding-asset` with `asset: 'USDC'`. This read operation is the library's explicit exception to the `/sapi/v1/equity/` route prefix. It validates Binance's USDC decimal-string fields and computes `amount = free + locked` with decimal arithmetic before converting all five output fields to JavaScript numbers. `freeze` and `withdrawing` are returned separately. No USDC record produces five numeric zeros; malformed USDC records and values that overflow or underflow to zero are rejected. Number conversion can lose decimal precision, and JavaScript arithmetic on the returned values can introduce rounding.
+The signed read uses `POST /sapi/v1/asset/get-funding-asset` with `asset: 'USDC'`. The SDK validates the original decimal strings and sums `free + locked` exactly. It returns numeric reporting fields and keeps `freeze` and `withdrawing` separate. A missing USDC row produces zeros. Duplicate or malformed USDC rows, overflow and nonzero underflow reject the read.
 
 ```js
 const funding = await client.getFundingWallet()
 // { USDC: { free: 5900, locked: 5, freeze: 0, withdrawing: 0, amount: 5905 } }
 ```
 
-`amount` includes locked funds and is not all spendable cash. This method does not substitute the Spot Wallet for the Funding Wallet.
+Only `free` is spendable. `amount` includes locked funds. The same breakdown appears in `portfolio.cash.USDC`. Read funding again if an order, withdrawal or other change could have affected the balance since the snapshot.
+
+### Portfolio
 
 `getPortfolio({ startTime, endTime, recvWindow } = {})`
 
-Combines the same equity reconstruction and bid-based PnL calculation as `getEquityWallet()` with the current Funding Wallet. It fetches history once and one current quote per nonzero estimated position, sharing each quote between valuation and PnL. History options select fills, not historical prices or a historical funding balance. Positions are valued at positive bids; cash uses the Funding Wallet's numeric `amount` and the explicit USDC/USD reporting assumption of 1. Calculations use decimal arithmetic on the converted cash amount and quote prices, with cost and percentage division rounded as described above, before conversion to finite JavaScript numbers; overflow and nonzero underflow are rejected. Numeric conversion may lose decimal precision. Each position also has `amountExact`, the unbuffered reconstructed quantity as a decimal string, for exact share caps in SELL calls. Weights are rounded to four decimal places with half-up ties and may not sum to exactly one.
+The portfolio combines one complete equity snapshot with one current funding read. It values positions at matching positive bids and assumes one USDC equals USD 1. A historical cutoff limits only the fills. The SDK calculates position values, cash totals, weights and PnL from original decimals. It converts the final report to finite numbers, rejecting overflow and nonzero underflow. Report numbers can lose precision. Weights round half up to four decimal places, so their sum can differ slightly from one.
+
+| Field | Representation | Use |
+| --- | --- | --- |
+| `quote.bidPrice`, `quote.askPrice` from `getQuote` | Source decimal strings when valid | Exact prices |
+| `wallet[symbol].amount`, `position.amountExact` | Unbuffered decimal strings | Share caps and SELL inputs |
+| `wallet[symbol].costBasisUsd` and wallet PnL | Decimal strings or `null` | Decimal accounting |
+| `position.amount`, `position.quote`, `position.usd`, `weight`, portfolio cost, PnL and totals | Numbers or `null` | Reporting and allocation |
+| `portfolio.cash.USDC.free`, `locked`, `freeze`, `withdrawing`, `amount` | Numbers | Current funding breakdown |
+| `positionOpenedAt`, `positionOpenedDaysAgo` | Integers or `null` | Epoch milliseconds and complete days |
 
 Each position includes numeric `costBasisUsd`, `unrealizedPnlUsd`, and `unrealizedPnlPercent`, or `null` when unavailable. Global `totals.unrealizedPnlUsd` is the sum of open-position PnL; `totals.unrealizedPnlPercent` divides that sum by the combined remaining cost basis and multiplies by 100. It is not an average of position percentages, and cash is excluded. If any position lacks a valid bid or known cost basis, both global PnL fields are `null`, while other available position results are retained.
 
@@ -372,7 +434,8 @@ const portfolio = await client.getPortfolio()
 //     totalUsd: 6805, positionsUsd: 900, cashUsd: 5905,
 //     unrealizedPnlUsd: 150, unrealizedPnlPercent: 20
 //   },
-//   cash: { USDC: { amount: 5905, quote: 1, usd: 5905, weight: 0.8677 } },
+//   cash: { USDC: { free: 5900, locked: 5, freeze: 0, withdrawing: 0,
+//                   amount: 5905, quote: 1, usd: 5905, weight: 0.8677 } },
 //   positions: {
 //     NVDA: {
 //       amount: 3, amountExact: '3', quote: 300, usd: 900, weight: 0.1323,
@@ -383,15 +446,21 @@ const portfolio = await client.getPortfolio()
 // }
 ```
 
-A successful quote response with no valid positive bid leaves that position's `amount`, `amountExact`, and known cost basis intact and sets its `quote`, `usd`, and PnL fields to `null`. A present `quote.symbol` that is invalid or does not match the position symbol after trimming and uppercasing has the same effect. It also sets `positionsUsd`, `totalUsd`, and every weight to `null`, preserving cash and other available position values. An unknown cost basis alone does not prevent market valuation or weight calculation. A rejected quote request rejects the report. Cash is always included; an empty portfolio has zero USD totals and null weights, while positive cash alone has weight 1. With no open positions, global unrealized PnL is `0` USD and its percentage is `null`. Reads occur sequentially and are not an atomic account snapshot.
+A successful response without a valid matching bid leaves the quantity and known cost basis intact. The affected position's quote, value and PnL, aggregate market values and all weights are `null`. Cash and other known position values remain available. An unknown cost basis alone leaves market values and weights available.
+
+An empty portfolio has zero USD totals and null weights. Positive cash alone has weight 1. With no positions, global unrealized PnL is zero USD and the percentage is `null`.
 
 ## Verification and build
 
 ```sh
-npm run test:offline
+npm test
+npm run benchmark
 npm run build
+npm pack --dry-run
 ```
 
-The offline suite uses dummy credentials, mocked HTTP, and mocked GAS services to test both runtime entry points, signing, order validation/sizing, reconciliation errors, pagination, and reports. It makes no live requests.
+`npm test` runs `npm run test:offline` with dummy credentials and mocked Node and GAS services. The offline benchmark measures the median of five four-position runs with a simulated 10 ms delay per HTTP call. Real latency depends on history length, network conditions and provider throttling.
 
-`npm test` runs `test/test.js`, uses `.env` credentials for a live GET exchange-info request, and saves the response to `.storage/exchangeInfo.json`. It is separate from the offline suite. Never use live credentials in POST, PUT, or DELETE tests, including the read-only Funding Wallet POST. Generate the GAS bundle through `npm run build`; do not edit it manually.
+`npm run test:live` is a separate optional diagnostic that uses local credentials for a single exchange-info GET and saves the response to `.storage/exchangeInfo.json`. Never use live credentials for POST, PUT or DELETE tests, including the Funding Wallet POST.
+
+Generate the GAS bundle with `npm run build`. The prepack hook rebuilds it. Check the dry run for only the source modules, generated GAS bundle, public documentation, schema and package manifest.

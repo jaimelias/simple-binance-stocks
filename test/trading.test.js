@@ -96,10 +96,14 @@ const harness = (t, Client, options = {}) => {
     const response = request(url, options)
     return { status: response.status, statusText: 'Mock', text: async () => response.body }
   }
-  globalThis.UrlFetchApp = { fetch: (url, options) => {
+  const gasFetch = (url, options) => {
     const response = request(url, options)
     return { getResponseCode: () => response.status, getContentText: () => response.body }
-  } }
+  }
+  globalThis.UrlFetchApp = {
+    fetch: gasFetch,
+    fetchAll: requests => requests.map(({ url, ...options }) => gasFetch(url, options))
+  }
   globalThis.Utilities = {
     getUuid: () => randomUUID(),
     computeHmacSha256Signature: (text, secret) => [...createHmac('sha256', secret).update(text).digest()]
@@ -1110,11 +1114,14 @@ for (const Client of [NodeClient, GasClient]) {
     assert.ok(calls.filter(call => call.path.endsWith('/quote')).every(call => call.payload.symbol === 'AAPL'))
   })
 
-  check('rejectMarketable compares converted quote prices', async ({ client, calls, state }) => {
+  check('rejectMarketable preserves sub-cent distances on either side of a limit', async ({ client, calls, state }) => {
     state.quote = { bidPrice: '2.99999999999999999999', askPrice: '3.00000000000000000001' }
+    await client.createLimitOrder(limit({ rejectMarketable: true }))
+    await client.createLimitOrder(limit({ side: 'SELL', rejectMarketable: true }))
+    state.quote = { bidPrice: '3.00000000000000000000', askPrice: '3.00000000000000000000' }
     await assert.rejects(client.createLimitOrder(limit({ rejectMarketable: true })), /rejectMarketable/)
     await assert.rejects(client.createLimitOrder(limit({ side: 'SELL', rejectMarketable: true })), /rejectMarketable/)
-    assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 0)
+    assert.equal(calls.filter(call => call.path.endsWith('/place')).length, 2)
   })
 
   check('rejectMarketable fails before submission for unavailable, invalid or failed quotes', async ({ client, calls, state }) => {
@@ -1210,7 +1217,7 @@ for (const Client of [NodeClient, GasClient]) {
     assert.ok(calls.every(call => call.payload.maxSpreadPercent === undefined))
   })
 
-  check('maxSpreadPercent accepts tiny positive limits and compares converted prices', async ({ client, calls, state }) => {
+  check('maxSpreadPercent accepts tiny positive limits and compares original prices', async ({ client, calls, state }) => {
     for (const [method, params] of placementOrders) {
       state.quote = { bidPrice: '100', askPrice: '100' }
       await client[method]({ ...params, maxSpreadPercent: 1e-20 })
@@ -1965,6 +1972,176 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(calls.length, count)
   })
 
+  test(`${runtime}: bounds valuation requests, retains symbol order and reads funding last`, async t => {
+    const { client, calls, state } = harness(t, Client)
+    assert.equal(client.quoteConcurrency, 2)
+    for (const value of [0, -1, null, 1.2, 5, '2', NaN, Infinity]) {
+      assert.throws(() => new Client({ quoteConcurrency: value }), /quoteConcurrency/)
+    }
+    const symbols = ['XYZ', 'ABC', 'AAPL', 'MSFT', 'NVDA']
+    state.trades = page(symbols.map((symbol, index) => fill(index, { symbol, qty: '1' })))
+    state.handler = call => {
+      if (call.path.endsWith('/quote')) {
+        assert.equal(call.method, 'GET')
+        assert.equal(call.headers['X-MBX-APIKEY'], 'dummy-key')
+        assert.deepEqual(Object.keys(call.payload), ['symbol'])
+        return { symbol: call.payload.symbol, bidPrice: String(symbols.indexOf(call.payload.symbol) + 1) }
+      }
+    }
+    const groups = []
+    if (Client === NodeClient) {
+      const getQuote = client.getQuote.bind(client)
+      let active = 0
+      client.getQuote = async symbol => {
+        if (!active++) groups.push([])
+        groups.at(-1).push(symbol)
+        const result = await getQuote(symbol)
+        // Complete the first request of each pair last.
+        if (symbols.indexOf(symbol) % 2 === 0) await new Promise(setImmediate)
+        active--
+        return result
+      }
+    } else {
+      const { fetchAll } = UrlFetchApp
+      UrlFetchApp.fetchAll = requests => {
+        groups.push(requests.map(({ url }) => new URL(url).searchParams.get('symbol')))
+        return fetchAll(requests)
+      }
+    }
+    const { positions, totals } = await client.getPortfolio()
+    assert.deepEqual(groups, [symbols.slice(0, 2), symbols.slice(2, 4), ...(Client === NodeClient ? [['NVDA']] : [])])
+    assert.deepEqual(Object.keys(positions), symbols)
+    assert.deepEqual(Object.values(positions).map(row => row.quote), [1, 2, 3, 4, 5])
+    assert.equal(totals.positionsUsd, 15)
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)),
+      ['history', 'quote', 'quote', 'quote', 'quote', 'quote', 'get-funding-asset'])
+  })
+
+  check('a throttled batch stops all later quotes, funding reads and placements', async ({ client, calls, errors, state }) => {
+    state.trades = page(['AAPL', 'MSFT', 'NVDA'].map((symbol, index) => fill(index, { symbol })))
+    state.handler = call => call.payload.symbol === 'MSFT' ? { httpStatus: 429, rawBody: 'slow down' } : undefined
+    for (const run of [() => client.getPortfolio(), () => client.sellPositions(null)]) {
+      calls.length = 0
+      await assert.rejects(run(), error => error === errors.at(-1) && /429/.test(error.message))
+      assert.deepEqual(calls.map(call => call.payload.symbol), [undefined, 'AAPL', 'MSFT'])
+    }
+    assert.equal(errors.length, 2)
+  })
+
+  test(`${runtime}: concurrency one and four respect the configured valuation batch size`, async t => {
+    const { state, calls } = harness(t, Client)
+    state.trades = page(['AAPL', 'MSFT', 'NVDA', 'OKTA'].map((symbol, i) => fill(i, { symbol })))
+    for (const quoteConcurrency of [1, 4]) {
+      const client = new Client({ API_KEY: 'dummy', API_SECRET: 'offline', quoteConcurrency })
+      const { fetchAll } = UrlFetchApp
+      let peak = 0, pending = 0
+      UrlFetchApp.fetchAll = requests => {
+        peak = Math.max(peak, requests.length)
+        return fetchAll(requests)
+      }
+      const getQuote = client.getQuote.bind(client)
+      client.getQuote = async symbol => {
+        peak = Math.max(peak, ++pending)
+        const result = await getQuote(symbol)
+        pending--
+        return result
+      }
+      calls.length = 0
+      const wallet = await client.getEquityWallet()
+      assert.equal(peak, quoteConcurrency)
+      assert.equal(Object.keys(wallet).length, 4)
+      assert.equal(calls.length, 5)
+      UrlFetchApp.fetchAll = fetchAll
+    }
+  })
+
+  check('a failed batch reports the first symbol error and never returns partial valuations', async ({ client, state, calls }) => {
+    state.trades = page(['AAPL', 'MSFT', 'NVDA'].map((symbol, i) => fill(i, { symbol })))
+    state.handler = call => call.path.endsWith('/quote')
+      ? { httpStatus: 503, rawBody: call.payload.symbol } : undefined
+    if (Client === NodeClient) {
+      const fetch = globalThis.fetch
+      globalThis.fetch = async (url, options) => {
+        const response = await fetch(url, options)
+        if (url.includes('symbol=AAPL')) await new Promise(setImmediate)
+        return response
+      }
+    }
+    await assert.rejects(client.getPortfolio(), /503.*AAPL/)
+    assert.equal(calls.length, 3)
+    if (Client === GasClient) {
+      UrlFetchApp.fetchAll = () => []
+      await assert.rejects(client.getPortfolio(), /Incomplete valuation quote batch/)
+    }
+  })
+
+  check('partial fills preserve exact execution and fee strings, independent of acknowledgements', async ({ client, calls, state }) => {
+    const detail = { orderId: 'order-1', status: 'PARTIALLY_FILLED', filledQty: '0.0000000000000001',
+      fee: '0.000000000000000003', trades: [{ qty: '0.0000000000000001', price: '3.0000000000000001' }] }
+    state.handler = call => call.path.endsWith('/detail') ? detail : undefined
+    const ack = await client.placeOrder(direct())
+    assert.equal(ack.status, 'S')
+    assert.equal(ack.filledQty, undefined)
+    assert.deepEqual(await client.getOrder({ orderId: ack.orderId }), detail)
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['exchangeInfo', 'quote', 'place', 'detail'])
+  })
+
+  check('history-only wallets skip quotes while keeping complete fill validation and exact costs', async ({ client, calls, state }) => {
+    for (const includeQuotes of [null, 'false', 0, 1]) {
+      await assert.rejects(client.getEquityWallet({ includeQuotes }), /includeQuotes/)
+    }
+    await assert.rejects(client.getPortfolio({ includeQuotes: false }), /includeQuotes/)
+    assert.equal(calls.length, 0)
+    state.trades = page([fill(0, { qty: '0.000000000000000001' })])
+    const options = { endTime: 12, includeQuotes: false }
+    const wallet = await client.getEquityWallet(options)
+    assert.deepEqual(wallet.AAPL, { amount: '0.000000000000000001', ...opened(0),
+      costBasisUsd: '0.000000000000000003', unrealizedPnlUsd: null, unrealizedPnlPercent: null })
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].payload.endTime, '12')
+    assert.equal(calls[0].payload.includeQuotes, undefined)
+    const first = fill(1)
+    state.trades = page([first, { ...first, price: '7' }])
+    await assert.rejects(client.getEquityWallet(options), /Conflicting/)
+    state.trades = page([first, Object.fromEntries(Object.entries(first).reverse())])
+    await assert.rejects(client.getEquityWallet(options), /distinct execution count/)
+    assert.ok(calls.every(call => call.path.endsWith('/trade/history')))
+  })
+
+  check('fresh snapshots and orders never reuse another valuation or funding balance', async ({ client, state, calls }) => {
+    state.trades = page([fill(0), fill(1, { symbol: 'MSFT' })])
+    for (const price of ['3', '4']) {
+      state.quote = { bidPrice: price, askPrice: price }
+      state.funding = [{ asset: 'USDC', free: price, locked: '1', freeze: '0', withdrawing: '0' }]
+      const portfolio = await client.getPortfolio()
+      assert.equal(portfolio.positions.AAPL.quote, Number(price))
+      assert.equal(portfolio.cash.USDC.free, Number(price))
+      assert.equal(portfolio.cash.USDC.amount, Number(price) + 1)
+    }
+    state.quote = { bidPrice: '99', askPrice: '101.000000000000000001' }
+    await assert.rejects(client.placeOrder(direct()), /maxSpreadPercent/)
+    assert.equal(calls.filter(c => c.path.endsWith('/quote')).length, 5)
+    assert.equal(calls.filter(c => c.path.endsWith('/get-funding-asset')).length, 2)
+    assert.equal(calls.filter(c => c.path.endsWith('/place')).length, 0)
+  })
+
+  check('price precision survives spread checks, market sizing, PnL and final portfolio rounding', async ({ client, calls, state }) => {
+    state.quote = { bidPrice: '10.000000000000000001', askPrice: '10.000000000000000002' }
+    await client.createMarketOrder({ symbol: 'AAPL', side: 'SELL', amountInUSD: 10 })
+    assert.equal(calls.at(-1).payload.quantity, '0.999')
+    state.trades = page([fill(0, { qty: '1', price: '10' })])
+    assert.equal((await client.getEquityWallet()).AAPL.unrealizedPnlUsd, '0.000000000000000001')
+    assert.equal((await client.getPortfolio()).positions.AAPL.unrealizedPnlUsd, 1e-18)
+    state.quote = { bidPrice: '1.0000000000000001' }
+    state.funding = [{ asset: 'USDC', free: '1.00000000000000009', locked: '0.00000000000000001',
+      freeze: '0', withdrawing: '0' }]
+    state.trades = page([fill(0, { qty: '1.0000000000000001', price: '1' })])
+    const report = await client.getPortfolio()
+    assert.equal(report.positions.AAPL.usd, 1.0000000000000002)
+    assert.equal(report.positions.AAPL.amountExact, '1.0000000000000001')
+    assert.equal(report.totals.totalUsd, 2.0000000000000004)
+  })
+
   check('wallet scans complete fixed sequential pages and tolerates sell-first traversal', async ({ client, calls, state }) => {
     const rows = Array.from({ length: 100 }, (_, i) => fill(i))
     rows[0] = fill(0, { side: 'SELL', qty: '2', executionAt: 100 })
@@ -2060,9 +2237,9 @@ for (const Client of [NodeClient, GasClient]) {
       await assert.rejects(client.getFundingWallet(), /representable numeric range/)
       await assert.rejects(client.getPortfolio(), /representable numeric range/)
     }
-    for (const amount of ['1', null, -1, NaN, Infinity]) {
-      client.getFundingWallet = async () => ({ USDC: { amount } })
-      await assert.rejects(client.getPortfolio(), /cash.amount/)
+    for (const free of [1, null, '-1', 'NaN', 'Infinity', '1e-9', undefined]) {
+      state.funding = [{ asset: 'USDC', free, locked: '0', freeze: '0', withdrawing: '0' }]
+      await assert.rejects(client.getPortfolio(), /funding.free/)
     }
   })
 
@@ -2194,7 +2371,7 @@ for (const Client of [NodeClient, GasClient]) {
     state.funding = [{ asset: 'USDC', free: '5900', locked: '5', freeze: '0', withdrawing: '0' }]
     assert.deepEqual(await client.getPortfolio({ startTime: 1, endTime: 5, recvWindow: 20000 }), {
       totals: { totalUsd: 6805, positionsUsd: 900, cashUsd: 5905, unrealizedPnlUsd: 150, unrealizedPnlPercent: 20 },
-      cash: { USDC: { amount: 5905, quote: 1, usd: 5905, weight: 0.8677 } },
+      cash: { USDC: { free: 5900, locked: 5, freeze: 0, withdrawing: 0, amount: 5905, quote: 1, usd: 5905, weight: 0.8677 } },
       positions: { NVDA: { amount: 3, amountExact: '3', quote: 300, usd: 900, weight: 0.1323, ...opened(0),
         costBasisUsd: 750, unrealizedPnlUsd: 150, unrealizedPnlPercent: 20 } }
     })
@@ -2210,7 +2387,7 @@ for (const Client of [NodeClient, GasClient]) {
     state.funding = []
     assert.deepEqual(await client.getPortfolio(), {
       totals: { totalUsd: 0, positionsUsd: 0, cashUsd: 0, unrealizedPnlUsd: 0, unrealizedPnlPercent: null },
-      cash: { USDC: { amount: 0, quote: 1, usd: 0, weight: null } }, positions: {}
+      cash: { USDC: { free: 0, locked: 0, freeze: 0, withdrawing: 0, amount: 0, quote: 1, usd: 0, weight: null } }, positions: {}
     })
     state.trades = page([fill(0, { qty: '1' })])
     state.quote = { bidPrice: '1' }
@@ -2267,18 +2444,13 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(orders[0].payload.quantity, '10')
   })
 
-  check('quote prices are numbers and other quote fields are preserved', async ({ client, state }) => {
+  check('quotes preserve wire decimals, malformed fields, missing prices and empty responses', async ({ client, state }) => {
     state.quote = { symbol: 'AAPL', bidPrice: '123.40', askPrice: '123.45', bidSize: '2', extra: true }
-    assert.deepEqual(await client.getQuote('AAPL'),
-      { symbol: 'AAPL', bidPrice: 123.4, askPrice: 123.45, bidSize: '2', extra: true })
+    assert.deepEqual(await client.getQuote('AAPL'), state.quote)
     state.quote = { bidPrice: 'bad', askPrice: null }
-    const invalid = await client.getQuote('AAPL')
-    assert.ok(Number.isNaN(invalid.bidPrice))
-    assert.equal(invalid.askPrice, null)
+    assert.deepEqual(await client.getQuote('AAPL'), state.quote)
     state.quote = { bidPrice: ' 3.00 ', askPrice: '1e2' }
-    const malformed = await client.getQuote('AAPL')
-    assert.ok(Number.isNaN(malformed.bidPrice))
-    assert.ok(Number.isNaN(malformed.askPrice))
+    assert.deepEqual(await client.getQuote('AAPL'), state.quote)
     state.quote = { symbol: 'AAPL' }
     assert.deepEqual(await client.getQuote('AAPL'), { symbol: 'AAPL' })
     state.quote = null

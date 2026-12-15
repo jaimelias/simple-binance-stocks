@@ -95,6 +95,19 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(calls.length, 2)
   })
 
+  test(`${runtime}: malformed preloads can be retried and the symbol index preserves first-match semantics`, async t => {
+    const { client, state, calls } = harness(t, Client)
+    state.exchange = { symbols: null }
+    const pending = client.getExchangeInfo()
+    assert.equal(client.getExchangeInfo(), pending)
+    await assert.rejects(pending, /exchangeInfo symbols/)
+    state.exchange = { symbols: [symbolRules(), symbolRules({ tradability: 'NONE' })] }
+    const [info, row] = await Promise.all([client.getExchangeInfo(), client.getSymbolInfo('OKTA')])
+    assert.equal(row, info.symbols[0])
+    assert.equal(await client.getSymbolInfo('OKTA'), row)
+    assert.equal(calls.length, 2)
+  })
+
   test(`${runtime}: concurrent failed exchange reads preserve the error and a later call retries`, async t => {
     const { client, state, calls, errors } = harness(t, Client)
     const failure = new Error('mock exchange transport failure')
