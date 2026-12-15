@@ -91,7 +91,9 @@ const exchangeInfo = await client.getExchangeInfo()
 const session = BinanceStocks.getNyMarketSession(new Date())
 ```
 
-The first `getExchangeInfo()` call preloads a deeply frozen response. Concurrent lookups share its pending request. A failed load leaves the next explicit call free to retry. Symbol lookups use a case-sensitive index over this snapshot. A new client obtains fresh rules. Every submission still fetches its own quote.
+Concurrent `getExchangeInfo()` and `getSymbolInfo()` calls share one pending request per client. The SDK checks every row while building the case-sensitive index. Each row must be an object with a nonblank string `symbol`. The first row wins for duplicate tickers. An empty array is valid.
+
+One malformed row rejects the entire load, even if the requested symbol appears earlier. The client discards failed loads so a later explicit lookup can retry. A successful snapshot is deeply frozen for the client's lifetime. Create a new client for fresh rules. Every submission still fetches its own quote.
 
 When both independent reads are required, a Worker can overlap the metadata request with its portfolio read.
 
@@ -356,9 +358,11 @@ The request field is `current`; the response field is `page`. Both methods retur
 
 ### Snapshot requests and concurrency
 
-The SDK validates every history page sequentially using a fixed cutoff and page size of 100. Once the history is complete, it requests one quote for each nonzero position. Workers and Node settle each group of requests concurrently. GAS uses [UrlFetchApp.fetchAll](https://developers.google.com/apps-script/reference/url-fetch/url-fetch-app#fetchallrequests) for groups of two or more and `fetch` for single requests. Results follow position order.
+The SDK validates every history page sequentially using a fixed cutoff and page size of 100. Once the history is complete, it requests one quote for each nonzero position unless `includeQuotes: false` was requested. Workers and Node settle each group of requests concurrently. The default GAS client uses [UrlFetchApp.fetchAll](https://developers.google.com/apps-script/reference/url-fetch/url-fetch-app#fetchallrequests) for groups of two or more and `fetch` for single requests. Results follow position order.
 
-For `P` history pages (at least one), `H` nonzero positions and concurrency `C`, successful reads cost the following.
+If you override `getQuote` or `apiClient`, GAS routes every valuation through that customization, including the final single position. The SDK keeps the same group size limit and waits for each group to settle. A synchronous custom transport can take one network wait per symbol.
+
+For `P` history pages (at least one), `H` nonzero positions and concurrency `C`, successful reads with the default transports cost the following.
 
 | Read | HTTP requests | Sequential waits |
 | --- | ---: | ---: |
@@ -400,6 +404,8 @@ If total sells exceed total buys, the selected trade window cannot establish a n
 ### Funding wallet
 
 `getFundingWallet({ recvWindow } = {})`
+
+When supplied, `recvWindow` must be an integer from 1 through 60000 milliseconds. Invalid values reject before the SDK calls the adapter or `errorLogger`. Transport failures still reach the logger.
 
 The signed read uses `POST /sapi/v1/asset/get-funding-asset` with `asset: 'USDC'`. The SDK validates the original decimal strings and sums `free + locked` exactly. It returns numeric reporting fields and keeps `freeze` and `withdrawing` separate. A missing USDC row produces zeros. Duplicate or malformed USDC rows, overflow and nonzero underflow reject the read.
 

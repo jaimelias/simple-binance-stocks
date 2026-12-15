@@ -8,6 +8,14 @@ export default class BinanceStocks extends BinanceStocksCore {
 
   apiClient(key, payload = {}) { return apiClient(this, key, payload, gasFetch) }
 
-  /** Use the native batch transport for a bounded group of valuation quotes. */
-  fetchValuationQuotes(symbols) { return gasValuationQuotes(this, symbols) }
+  /** Native batches bypass both methods, so honor overrides through the shared quote path. */
+  fetchValuationQuotes(symbols) {
+    if (this.getQuote !== defaultGetQuote || this.apiClient !== defaultApiClient) {
+      return super.fetchValuationQuotes(symbols)
+    }
+    return gasValuationQuotes(this, symbols)
+  }
 }
+
+// Capture the original methods before a caller can customize an instance, subclass or prototype.
+const { getQuote: defaultGetQuote, apiClient: defaultApiClient } = BinanceStocks.prototype

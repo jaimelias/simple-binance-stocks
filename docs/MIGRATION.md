@@ -2,6 +2,12 @@
 
 Use version 3 for both the Worker package and the generated Apps Script bundle. Version 2 projects can stay pinned until their consumers have been checked. The quote price type change is the reason for the major version.
 
+## Updating from 3.0.0 to 3.0.1
+
+- Exchange metadata must contain a `symbols` array of objects with nonblank string tickers. A malformed row rejects the shared load before caching. A later explicit call can request fresh data.
+- If you set `quoteConcurrency: 1` solely to keep a custom GAS `getQuote` or `apiClient` in use, you can remove that workaround. All valuation groups now honor the override. Keep the setting if you need serial reads.
+- Handle invalid `getFundingWallet({ recvWindow })` values at the call site. As in 2.0.18, the SDK rejects them before invoking the adapter or the error logger.
+
 ## API changes
 
 | Area | 3.0 behavior | Migration |
@@ -50,4 +56,4 @@ async function portfolioRows(client) {
 }
 ```
 
-Use a text-formatted column for exact quantities. One scheduled read can populate a complete range. The SDK uses `UrlFetchApp.fetchAll` for independent valuation batches and `UrlFetchApp.fetch` for single requests. Each request still counts toward provider quotas. Order submission stays sequential in `sellPositions`.
+Use a text-formatted column for exact quantities. One scheduled read can populate a complete range. The default client uses `UrlFetchApp.fetchAll` for independent valuation batches and `UrlFetchApp.fetch` for single requests. Each request still counts toward provider quotas. Order submission stays sequential in `sellPositions`.

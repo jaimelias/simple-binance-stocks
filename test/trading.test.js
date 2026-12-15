@@ -2017,6 +2017,48 @@ for (const Client of [NodeClient, GasClient]) {
       ['history', 'quote', 'quote', 'quote', 'quote', 'quote', 'get-funding-asset'])
   })
 
+  for (const method of ['getQuote', 'apiClient']) {
+    check(`uses the custom ${method} for full valuation groups and the final singleton`, async ({ client, calls, state }) => {
+      const symbols = ['AAPL', 'MSFT', 'NVDA']
+      state.trades = page(symbols.map((symbol, i) => fill(i, { symbol, qty: '1' })))
+      const requested = []
+      const customQuote = symbol => {
+        requested.push(symbol)
+        return { symbol, bidPrice: '22', askPrice: '22.01' }
+      }
+      if (method === 'getQuote') client.getQuote = customQuote
+      else {
+        const send = client.apiClient.bind(client)
+        client.apiClient = (key, payload) => key === 'quote' ? customQuote(payload.symbol) : send(key, payload)
+      }
+      const portfolio = await client.getPortfolio()
+      assert.deepEqual(Object.values(portfolio.positions).map(row => row.quote), [22, 22, 22])
+      const wallet = await client.getEquityWallet()
+      assert.deepEqual(Object.values(wallet).map(row => row.unrealizedPnlUsd), ['19', '19', '19'])
+      assert.deepEqual(requested, [...symbols, ...symbols])
+      assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['history', 'get-funding-asset', 'history'])
+    })
+  }
+
+  check('custom quote failures drain the group before rejecting and never fall back to native quotes', async ({ client, calls, state }) => {
+    state.trades = page(['AAPL', 'MSFT', 'NVDA'].map((symbol, i) => fill(i, { symbol })))
+    const requested = []
+    const failure = new Error('first quote unavailable')
+    let drained = false
+    client.getQuote = symbol => {
+      requested.push(symbol)
+      if (symbol === 'MSFT') throw new Error('second quote unavailable')
+      return new Promise((resolve, reject) => setImmediate(() => {
+        drained = true
+        reject(failure)
+      }))
+    }
+    await assert.rejects(client.getPortfolio(), error => error === failure)
+    assert.equal(drained, true)
+    assert.deepEqual(requested, ['AAPL', 'MSFT'])
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['history'])
+  })
+
   check('a throttled batch stops all later quotes, funding reads and placements', async ({ client, calls, errors, state }) => {
     state.trades = page(['AAPL', 'MSFT', 'NVDA'].map((symbol, index) => fill(index, { symbol })))
     state.handler = call => call.payload.symbol === 'MSFT' ? { httpStatus: 429, rawBody: 'slow down' } : undefined
@@ -2204,6 +2246,30 @@ for (const Client of [NodeClient, GasClient]) {
     state.handler = call => call.path.endsWith('/trade/history')
       ? call.payload.current === '1' ? page(rows, 1, 101) : { httpStatus: 429, rawBody: 'rate limit' } : undefined
     await assert.rejects(client.getEquityWallet(), /429/)
+  })
+
+  check('invalid funding windows fail before dispatch or logging, even with a custom adapter', async ({ client, calls, errors }) => {
+    for (const recvWindow of [0, -1, 60001, 1.5, '5000', null, NaN, Infinity]) {
+      await assert.rejects(client.getFundingWallet({ recvWindow }), /fundingWallet.recvWindow/)
+    }
+    assert.deepEqual(calls, [])
+    assert.deepEqual(errors, [])
+    const dispatched = []
+    client.apiClient = async (key, payload) => {
+      dispatched.push([key, payload.recvWindow])
+      return []
+    }
+    await assert.rejects(client.getFundingWallet({ recvWindow: 0 }), /fundingWallet.recvWindow/)
+    for (const recvWindow of [1, 60000]) await client.getFundingWallet({ recvWindow })
+    assert.deepEqual(dispatched, [['fundingWallet', 1], ['fundingWallet', 60000]])
+    assert.deepEqual(errors, [])
+  })
+
+  check('funding transport failures still reach the logger once', async ({ client, calls, state, errors }) => {
+    state.handler = () => ({ httpStatus: 503, rawBody: 'funding unavailable' })
+    await assert.rejects(client.getFundingWallet(), error => error === errors[0] && /503/.test(error.message))
+    assert.equal(errors.length, 1)
+    assert.equal(calls.length, 1)
   })
 
   check('funding uses its POST route and exact free plus locked balance', async ({ client, calls, state }) => {
@@ -2461,6 +2527,26 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(await client.getQuote('AAPL'), null)
   })
 }
+
+test('GAS keeps native batching for default clients alongside a custom subclass', async t => {
+  const { client, state } = harness(t, GasClient, { quoteConcurrency: 4 })
+  const symbols = ['AAPL', 'MSFT', 'NVDA', 'OKTA', 'MU']
+  state.trades = page(symbols.map((symbol, i) => fill(i, { symbol, qty: '1' })))
+  const groups = []
+  const { fetchAll } = UrlFetchApp
+  UrlFetchApp.fetchAll = requests => {
+    groups.push(requests.map(({ url }) => new URL(url).searchParams.get('symbol')))
+    return fetchAll(requests)
+  }
+  class CustomClient extends GasClient {
+    getQuote(symbol) { return { symbol, bidPrice: '7' } }
+  }
+  const custom = new CustomClient({ API_KEY: 'dummy', API_SECRET: 'offline', quoteConcurrency: 4 })
+  assert.equal((await custom.getPortfolio()).totals.positionsUsd, 35)
+  assert.deepEqual(groups, [])
+  assert.equal((await client.getPortfolio()).totals.positionsUsd, 15)
+  assert.deepEqual(groups, [symbols.slice(0, 4)])
+})
 
 // JSON cannot carry undefined, so exercise that distinct input through the real getter and shared guards directly.
 for (const [name, extra] of [['omitted', {}], ['explicitly undefined', { minQty: undefined }]]) {

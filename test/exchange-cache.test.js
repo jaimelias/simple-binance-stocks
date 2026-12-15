@@ -108,6 +108,30 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(calls.length, 2)
   })
 
+  test(`${runtime}: reject malformed rows before caching even when the requested row is valid`, async t => {
+    const { client, state, calls } = harness(t, Client)
+    const valid = symbolRules()
+    for (const row of [null, [], 'OKTA', {}, { symbol: null }, { symbol: 42 }, { symbol: '   ' }]) {
+      state.exchange = { symbols: [valid, row] }
+      const before = calls.length
+      const [preload, lookup] = await Promise.allSettled([client.getExchangeInfo(), client.getSymbolInfo('OKTA')])
+      assert.equal(preload.status, 'rejected')
+      assert.equal(lookup.status, 'rejected')
+      assert.equal(lookup.reason, preload.reason)
+      assert.match(lookup.reason.message, /exchangeInfo symbol/)
+      assert.equal(client.exchangeInfo, null)
+      assert.equal(calls.length, before + 1)
+    }
+    state.exchange = { symbols: [null, valid] }
+    await assert.rejects(client.getSymbolInfo('OKTA'), /exchangeInfo symbol/)
+    const before = calls.length
+    state.exchange = { symbols: [valid] }
+    const row = await client.getSymbolInfo('OKTA')
+    assert.equal(row, (await client.getExchangeInfo()).symbols[0])
+    assert.ok(Object.isFrozen(row))
+    assert.equal(calls.length, before + 1)
+  })
+
   test(`${runtime}: concurrent failed exchange reads preserve the error and a later call retries`, async t => {
     const { client, state, calls, errors } = harness(t, Client)
     const failure = new Error('mock exchange transport failure')

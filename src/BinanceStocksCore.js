@@ -41,6 +41,15 @@ export default class BinanceStocksCore {
   /** Preserve the exchange's decimal price strings, including trailing zeros and sub-cent precision. */
   getQuote(symbol) { return this.apiClient('quote', { symbol }) }
 
+  /** Drain the current group even on synchronous failures, then report the first error in symbol order. */
+  async fetchValuationQuotes(symbols) {
+    const results = await Promise.allSettled(symbols.map(async symbol => this.getQuote(symbol)))
+    return results.map(result => {
+      if (result.status === 'rejected') throw result.reason
+      return result.value
+    })
+  }
+
   /** Preload or reuse the single immutable rule snapshot for this client. */
   getExchangeInfo() { return getExchangeInfo(this) }
 

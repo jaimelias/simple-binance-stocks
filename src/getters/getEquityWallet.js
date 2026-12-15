@@ -36,23 +36,12 @@ const remainingCost = fills => {
   return { cost, positionOpenedAt }
 }
 
-/** Drain one bounded group before propagating the first transport error in symbol order. */
-const readQuotes = async (main, symbols) => {
-  if (symbols.length === 1) return [await main.getQuote(symbols[0])]
-  if (main.fetchValuationQuotes) return main.fetchValuationQuotes(symbols)
-  const results = await Promise.allSettled(symbols.map(symbol => main.getQuote(symbol)))
-  return results.map(result => {
-    if (result.status === 'rejected') throw result.reason
-    return result.value
-  })
-}
-
 /** Price only nonzero positions from a completely validated history, without reusing any quotes. */
 const valuePositions = async (main, positions) => {
   const symbols = [...positions.keys()]
   for (let first = 0; first < symbols.length; first += main.quoteConcurrency) {
     const batch = symbols.slice(first, first + main.quoteConcurrency)
-    const quotes = await readQuotes(main, batch)
+    const quotes = batch.length === 1 ? [await main.getQuote(batch[0])] : await main.fetchValuationQuotes(batch)
     for (const [index, symbol] of batch.entries()) {
       const quote = quotes[index]
       const position = positions.get(symbol)
