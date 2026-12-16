@@ -1,23 +1,17 @@
-import { validate } from 'zod/mini'
-import { boolean } from '../schemas/fields.js'
-import { publicOptions, orderAmount, decimalValue, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
-import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
-import { placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
+import { assertInput, boolean } from '../schemas/fields.js'
+import { publicOptions, orderAmount, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
+import { preparePlacement, loadPlacementRules, validatePlacementOptions, sizeOrder, submitOrder } from '../utilities/orderPreparation.js'
 
 /** Size a LIMIT order with a required spread check and optional marketability guard. */
 export const createLimitOrder = async (main, options) => {
   const { amountInUSD, entryPrice, rejectMarketable = false, maxSpreadPercent = 2,
     bufferSteps, maxSellQuantity, beforeSubmit, ...params } = publicOptions(options, 'createLimitOrder')
-  if (!validate(boolean, rejectMarketable)) throw new TypeError('rejectMarketable must be a boolean')
+  assertInput(boolean, rejectMarketable, 'rejectMarketable ')
   validateMaxSpreadPercent(maxSpreadPercent)
   const amount = orderAmount(amountInUSD)
-  const payload = placementPayload({ ...params, orderType: 'LIMIT', price: entryPrice, quantity: '1' })
-  const sizing = { bufferSteps, maxSellQuantity, beforeSubmit }
-  validatePlacementOptions(payload.side, sizing)
-  assertOrder(payload)
-  const price = decimalValue(payload.price, 'entryPrice')
-  const rules = await loadOrderRules(main, payload.symbol)
-  payload.quantity = amount.divToInt(price.times(rules.stepSize)).times(rules.stepSize).toString()
-  applySellSizing(main, payload, rules, sizing)
-  return submitOrder(main, payload, rules, { rejectMarketable, maxSpreadPercent, beforeSubmit })
+  const order = preparePlacement({ ...params, orderType: 'LIMIT', price: entryPrice }, amount)
+  const sizing = validatePlacementOptions(order.payload.side, { bufferSteps, maxSellQuantity, beforeSubmit })
+  const rules = await loadPlacementRules(main, order)
+  sizeOrder(main, order, rules, sizing)
+  return submitOrder(main, order, rules, { rejectMarketable, maxSpreadPercent, beforeSubmit })
 }

@@ -1,7 +1,6 @@
-import { publicOptions, orderAmount, decimalValue, normalizeSymbol, quotePrice, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
-import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
-import { placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
-import { logError } from '../utilities/logError.js'
+import { publicOptions, orderAmount, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
+import { preparePlacement, loadPlacementRules, validatePlacementOptions, sizeOrder, orderBid, submitOrder } from '../utilities/orderPreparation.js'
+import { logAndRethrow } from '../utilities/logError.js'
 
 /** Buy by notional or size a sell using one bid quote, always guarding the spread. */
 export const createMarketOrder = async (main, options) => {
@@ -9,30 +8,21 @@ export const createMarketOrder = async (main, options) => {
     publicOptions(options, 'createMarketOrder')
   validateMaxSpreadPercent(maxSpreadPercent)
   const amount = orderAmount(amountInUSD)
-  const payload = placementPayload({ ...params, orderType: 'MARKET',
-    ...(params.side === 'SELL' ? { quantity: '1' } : { notional: amount.toString() }) })
-  const sizing = { bufferSteps, maxSellQuantity, beforeSubmit }
-  validatePlacementOptions(payload.side, sizing)
-  assertOrder(payload)
-  const rules = await loadOrderRules(main, payload.symbol)
+  const order = preparePlacement({ ...params, orderType: 'MARKET' }, amount)
+  const { payload, values } = order
+  const sizing = validatePlacementOptions(payload.side, { bufferSteps, maxSellQuantity, beforeSubmit })
+  const rules = await loadPlacementRules(main, order)
   let estimatedNotional
-  let quote
+  let sizingQuote
   if (payload.side === 'SELL') {
-    quote = await main.getQuote(payload.symbol)
-    let bid
+    const quote = await main.getQuote(payload.symbol)
     try {
-      if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== payload.symbol) {
-        throw new TypeError('quote.symbol does not match the order symbol')
-      }
-      bid = quotePrice(quote, 'bidPrice')
+      sizingQuote = orderBid(quote, payload.symbol)
     } catch (error) {
-      await logError(main, error)
-      throw error
+      return await logAndRethrow(main, error)
     }
-    const quantity = amount.divToInt(bid.times(rules.stepSize)).times(rules.stepSize)
-    payload.quantity = quantity.toString()
-    applySellSizing(main, payload, rules, sizing)
-    estimatedNotional = decimalValue(payload.quantity, 'quantity').times(bid)
+    sizeOrder(main, order, rules, sizing, sizingQuote)
+    estimatedNotional = values.quantity.times(sizingQuote.bid)
   }
-  return submitOrder(main, payload, rules, { estimatedNotional, maxSpreadPercent, quote, beforeSubmit })
+  return submitOrder(main, order, rules, { estimatedNotional, maxSpreadPercent, sizingQuote, beforeSubmit })
 }

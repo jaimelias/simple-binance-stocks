@@ -3,14 +3,16 @@ import { boolean, choice, decimal, integer, nonnegativeInt, price, recvWindow, s
 import { placement, requests } from './requests.js'
 
 export const quoteConcurrency = integer(1, 4)
-export const amountInUSD = z.number().check(z.gt(0))
-export const maxSpreadPercent = z.number().check(z.gt(0), z.lte(2))
+const amountError = 'amountInUSD must be a finite number greater than zero'
+const spreadError = 'maxSpreadPercent must be a finite number greater than 0 and at most 2'
+export const amountInUSD = z.number(amountError).check(z.gt(0, amountError))
+export const maxSpreadPercent = z.number(spreadError).check(z.gt(0, spreadError), z.lte(2, spreadError))
 export const bufferSteps = nonnegativeInt
 /** @typedef {Readonly<import('./requests.js').RequestParams['placeOrder'] & {clientOrderId: string, quantityMode: 'EXACT', maxSpreadPercent: number}>} FinalOrder */
 /** @type {z.ZodMiniCustom<(finalOrder: FinalOrder) => unknown>} */
-export const beforeSubmit = z.custom(value => typeof value === 'function')
+export const beforeSubmit = z.custom(value => typeof value === 'function', 'beforeSubmit must be a function')
 const quantityMode = choice('EXACT', 'ESTIMATED_EXIT')
-export const positions = z.nullable(z.custom(Array.isArray))
+export const positions = z.nullable(z.custom(Array.isArray, 'positions must be null or an array of { symbol } objects'))
 
 const optional = z.optional
 const numeric = z.union([decimal, amountInUSD])
@@ -50,8 +52,6 @@ export const inputs = {
 }
 
 /** @typedef {{[K in keyof typeof inputs]: z.infer<(typeof inputs)[K]>}} UserParams */
-/** @type {Record<string, z.core.$ZodType<string, string>>} */
-export const optionKeys = Object.fromEntries(Object.entries(inputs).map(([name, schema]) => [name, z.keyof(schema)]))
 
 // Check the cap and buffer values before checking whether the side and mode allow them.
 export const sellOptions = z.any().check(z.superRefine(({ side, bufferSteps, maxSellQuantity, quantityMode: mode }, ctx) => {

@@ -2,7 +2,7 @@ import { getSignature } from './gasCrypto.js'
 import { requestParams, requestParts, parseResponse } from '../utilities/rest.js'
 import { endpoints } from '../utilities/endpointsMaster.js'
 import { quote } from '../utilities/endpointAsserts.js'
-import { logError } from '../utilities/logError.js'
+import { logAndRethrow } from '../utilities/logError.js'
 
 const statusText = {
   400: 'Bad Request', 401: 'Unauthorized', 403: 'Forbidden', 404: 'Not Found',
@@ -44,7 +44,6 @@ export const gasValuationQuotes = async (main, symbols) => {
     }
     return responses.map(response => parse(endpoints.quote, response))
   } catch (error) {
-    await logError(main, error)
-    throw error
+    return await logAndRethrow(main, error)
   }
 }

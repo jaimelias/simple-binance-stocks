@@ -1412,6 +1412,102 @@ for (const Client of [NodeClient, GasClient]) {
     }
   })
 
+  check('market SELL sizes and checks notional with the first bid, then rereads the quote for spread', async ({ client, calls, state }) => {
+    state.rules.maxNotional = '12'
+    const reads = []
+    let bids = 0
+    client.getQuote = async () => ({
+      get symbol() { reads.push('symbol'); return 'aapl' },
+      get bidPrice() { reads.push('bid'); return ++bids === 1 ? '3' : '4' },
+      get askPrice() { reads.push('ask'); return '4.01' }
+    })
+    let snapshot
+    await client.createMarketOrder({
+      symbol: 'AAPL', side: 'SELL', amountInUSD: 12, maxSellQuantity: '003.555999', bufferSteps: 1,
+      beforeSubmit: order => { snapshot = order }
+    })
+    assert.deepEqual(reads, ['symbol', 'symbol', 'bid', 'symbol', 'symbol', 'bid', 'ask'])
+    assert.equal(snapshot.quantity, '3.554')
+    assert.equal(calls.at(-1).payload.quantity, snapshot.quantity)
+    assert.equal(calls.at(-1).payload.maxSellQuantity, undefined)
+  })
+
+  check('a failing second bid getter logs the same error once and stops before the ask or callback', async ({ client, calls, errors }) => {
+    const failure = Object.freeze(new Error('second bid failed'))
+    let reads = 0
+    client.getQuote = async () => ({
+      get bidPrice() {
+        if (++reads === 1) return '3'
+        throw failure
+      },
+      get askPrice() { assert.fail('unexpected ask read') }
+    })
+    await assert.rejects(client.createMarketOrder({
+      symbol: 'AAPL', side: 'SELL', amountInUSD: 12, beforeSubmit: () => assert.fail('unexpected callback')
+    }), error => error === failure)
+    assert.equal(reads, 2)
+    assert.equal(errors.length, 1)
+    assert.equal(errors[0], failure)
+    assert.ok(calls.every(call => call.path.endsWith('/exchangeInfo')))
+  })
+
+  check('placement errors keep their original precedence before any requests', async ({ client, calls, errors }) => {
+    for (const [method, params, message] of [
+      ['createLimitOrder', limit({ rejectMarketable: null, maxSpreadPercent: 0 }), 'rejectMarketable must be a boolean'],
+      ['createMarketOrder', { amountInUSD: 0, maxSpreadPercent: 3 }, 'maxSpreadPercent must be a finite number greater than 0 and at most 2'],
+      ['createMarketOrder', { amountInUSD: Infinity }, 'amountInUSD must be a finite number greater than zero'],
+      ['placeOrder', direct({ symbol: ' ', side: null }), 'symbol must be a non-empty string'],
+      ['placeOrder', direct({ side: null, price: 'bad' }), 'side cannot be null'],
+      ['placeOrder', direct({ beforeSubmit: null, bufferSteps: -1 }), 'beforeSubmit must be a function'],
+      ['placeOrder', direct({ maxSellQuantity: 2 }), 'maxSellQuantity must be a decimal string'],
+      ['placeOrder', direct({ side: 'SELL', bufferSteps: 0, quantity: undefined }), 'quantity must be a positive decimal']
+    ]) await assert.rejects(client[method](params), { name: 'TypeError', message })
+    assert.deepEqual(calls, [])
+    assert.deepEqual(errors, [])
+  })
+
+  checkAutomatic('only sized SELL orders canonicalize the original quantity string', async ({ client, calls }) => {
+    const snapshots = []
+    const params = direct({ side: 'SELL', price: '003.00', quantity: '01.000', beforeSubmit: order => snapshots.push(order) })
+    await client.placeOrder(params)
+    await client.placeOrder({ ...params, quantityMode: 'EXACT' })
+    const sent = calls.filter(call => call.path.endsWith('/place')).map(call => call.payload)
+    for (const orders of [snapshots, sent]) {
+      assert.deepEqual(orders.map(order => order.quantity), ['1', '01.000'])
+      assert.deepEqual(orders.map(order => order.price), ['003.00', '003.00'])
+    }
+    assert.equal(params.quantity, '01.000')
+  })
+
+  check('market SELL sizing stops before the spread read while adjusted orders check notional after it', async ({ client, calls, errors }) => {
+    const reads = []
+    client.getQuote = () => ({
+      get bidPrice() { reads.push('bid'); return '3' },
+      get askPrice() { reads.push('ask'); return '3.01' }
+    })
+    const sell = { symbol: 'AAPL', side: 'SELL' }
+    await assert.rejects(client.createMarketOrder({ ...sell, amountInUSD: 0.001 }),
+      { name: 'RangeError', message: 'quantity must be greater than zero' })
+    const tooSmall = { name: 'RangeError', message: 'notional is outside symbol bounds' }
+    await assert.rejects(client.createMarketOrder({ ...sell, amountInUSD: 0.003 }), tooSmall)
+    assert.deepEqual(reads, ['bid', 'bid'])
+    await assert.rejects(client.placeOrder({ ...sell, orderType: 'MARKET', quantity: '0.001', bufferSteps: 0 }), tooSmall)
+    assert.deepEqual(reads, ['bid', 'bid', 'bid', 'ask'])
+    assert.deepEqual(errors, [])
+    assert.ok(calls.every(call => call.path.endsWith('/exchangeInfo')))
+  })
+
+  check('sizing rechecks fractional GTC and preserves zero-quantity errors before fetching a quote', async ({ client, calls }) => {
+    await assert.rejects(client.placeOrder(direct({
+      side: 'SELL', quantity: '2', maxSellQuantity: '1.234', timeInForce: 'GTC'
+    })), { name: 'TypeError', message: 'placeOrder: fractional GTC orders require tradingSession EXTENDED or 24H' })
+    await assert.rejects(client.createLimitOrder(limit({ amountInUSD: 0.001 })),
+      { name: 'TypeError', message: 'placeOrder.quantity must be a positive decimal string' })
+    await assert.rejects(client.createLimitOrder(limit({ side: 'SELL', amountInUSD: 0.001, bufferSteps: 0 })),
+      { name: 'RangeError', message: 'quantity must be greater than zero' })
+    assert.ok(calls.every(call => call.path.endsWith('/exchangeInfo')))
+  })
+
   check('rejects invalid sizing and never rounds up to a minimum', async ({ client, calls, state }) => {
     for (const value of ['10', 0, -1, NaN, Infinity, null, true, undefined]) {
       await assert.rejects(client.createLimitOrder(limit({ amountInUSD: value })), /amountInUSD/)
@@ -1494,6 +1590,33 @@ for (const Client of [NodeClient, GasClient]) {
     for (const invalid of ['short', 'x'.repeat(37), ' '.repeat(32)]) {
       await assert.rejects(client.placeOrder(direct({ clientOrderId: invalid })), /clientOrderId/)
     }
+  })
+
+  check('invalid generated order IDs fail after the quote and before persistence or submission', async ({ client, calls, errors }) => {
+    client.createClientOrderId = () => 'short'
+    await assert.rejects(client.placeOrder(direct({ beforeSubmit: () => assert.fail('unexpected callback') })), {
+      name: 'TypeError', message: 'placeOrder.clientOrderId must contain 32 to 36 letters, digits, underscores, or hyphens'
+    })
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['exchangeInfo', 'quote'])
+    assert.deepEqual(errors, [])
+  })
+
+  check('transport rechecks a payload changed by an adapter after the final snapshot', async ({ client, calls, errors }) => {
+    const send = client.apiClient.bind(client)
+    const clientOrderId = 'a'.repeat(32)
+    let snapshot
+    client.apiClient = (key, payload) => {
+      if (key === 'placeOrder') payload.quantity = '0'
+      return send(key, payload)
+    }
+    await assert.rejects(client.placeOrder(direct({
+      clientOrderId, price: '003.00', quantity: '01.000', beforeSubmit: order => { snapshot = order }
+    })), { name: 'TypeError', message: 'placeOrder.quantity must be a positive decimal string', clientOrderId })
+    assert.equal(snapshot.price, '003.00')
+    assert.equal(snapshot.quantity, '01.000')
+    assert.ok(Object.isFrozen(snapshot))
+    assert.equal(errors.length, 1)
+    assert.ok(!calls.some(call => call.path.endsWith('/place')))
   })
 
   check('retains identifiers and error identity without retrying uncertain writes', async ({ client, calls, state, errors }) => {
@@ -2246,6 +2369,61 @@ for (const Client of [NodeClient, GasClient]) {
     state.handler = call => call.path.endsWith('/trade/history')
       ? call.payload.current === '1' ? page(rows, 1, 101) : { httpStatus: 429, rawBody: 'rate limit' } : undefined
     await assert.rejects(client.getEquityWallet(), /429/)
+  })
+
+  check('custom exchange getters are validated before indexing or caching', async ({ client }) => {
+    let reads = 0
+    client.apiClient = async () => ({ symbols: [{ get symbol() { return ++reads === 2 ? ' ' : 'AAPL' } }] })
+    await assert.rejects(client.getSymbolInfo('AAPL'), { name: 'TypeError', message: 'Invalid exchangeInfo symbol row' })
+    assert.equal(reads, 2)
+    assert.equal(client.exchangeInfo, null)
+  })
+
+  check('custom funding getters are validated before filtering USDC records', async ({ client }) => {
+    let reads = 0
+    client.apiClient = async () => [{ get asset() { return ++reads === 2 ? '' : 'USDC' } }]
+    await assert.rejects(client.getFundingWallet(), { name: 'TypeError', message: 'Malformed Funding Wallet response' })
+    assert.equal(reads, 2)
+  })
+
+  for (const [field, first, second, message] of [
+    ['total', 1, -1, 'Invalid trade history pagination metadata'],
+    ['executionId', 'id', ' ', 'Malformed trade history row'],
+    ['quote', 'USDC', 'EUR', 'Malformed trade history row'],
+    ['executionAt', 1, -1, 'trade.executionAt must be a nonnegative safe integer']
+  ]) {
+    check(`custom history getters check ${field} again before using the fill`, async ({ client }) => {
+      const row = fill(1)
+      const history = page([row])
+      let reads = 0
+      Object.defineProperty(field === 'total' ? history : row, field, {
+        get: () => ++reads === 2 ? second : first
+      })
+      client.apiClient = async () => history
+      await assert.rejects(client.getEquityWallet({ includeQuotes: false }), { name: 'TypeError', message })
+      assert.equal(reads, 2)
+    })
+  }
+
+  check('custom history getters stop at the first invalid field and propagate getter errors unchanged', async ({ client }) => {
+    const failure = new Error('side getter failed')
+    const row = { ...fill(1), executionId: ' ', get side() { throw failure } }
+    client.apiClient = async () => page([row])
+    await assert.rejects(client.getEquityWallet(), { name: 'TypeError', message: 'Malformed trade history row' })
+    row.executionId = 'id'
+    await assert.rejects(client.getEquityWallet(), error => error === failure)
+  })
+
+  check('custom history getters read an omitted quote once and ignore extra fields', async ({ client }) => {
+    let reads = 0
+    const row = {
+      ...fill(1),
+      get quote() { reads++; return undefined },
+      get extra() { throw new Error('unexpected extra field access') }
+    }
+    client.apiClient = async () => page([row])
+    assert.equal((await client.getEquityWallet({ includeQuotes: false })).AAPL.amount, '0.01')
+    assert.equal(reads, 1)
   })
 
   check('invalid funding windows fail before dispatch or logging, even with a custom adapter', async ({ client, calls, errors }) => {

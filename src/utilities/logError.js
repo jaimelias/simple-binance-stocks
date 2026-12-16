@@ -1,5 +1,5 @@
-/** Attach request identifiers and await logging without replacing the original failure. */
-export const logError = async (main, error, key, payload) => {
+/** Attach request identifiers, await logging, and rethrow the original failure. */
+export const logAndRethrow = async (main, error, key, payload) => {
   const field = key === 'placeOrder' ? 'clientOrderId' : key === 'cancelOrder' ? 'orderId' : undefined
   if (field && error !== null && (typeof error === 'object' || typeof error === 'function')) {
     try {
@@ -13,4 +13,5 @@ export const logError = async (main, error, key, payload) => {
   } catch {
     // Logger failures must not replace the API or quote-validation error.
   }
+  throw error
 }

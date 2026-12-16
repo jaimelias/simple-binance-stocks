@@ -1,6 +1,6 @@
 import { validate } from 'zod/mini'
-import { decimalString, plainObject, text } from '../schemas/fields.js'
-import { amountInUSD, maxSpreadPercent, optionKeys } from '../schemas/inputs.js'
+import { assertInput, decimalString, plainObject, text } from '../schemas/fields.js'
+import { amountInUSD, inputs, maxSpreadPercent } from '../schemas/inputs.js'
 import Decimal from './decimal.js'
 
 /**
@@ -15,17 +15,17 @@ export const publicOptions = (value, method) => {
   const result = {}
   for (const [key, entry] of Object.entries(value)) {
     if (entry === undefined) continue
-    if (!validate(optionKeys[method], key)) throw new TypeError(`${key} is not allowed`)
+    if (!Object.hasOwn(inputs[method].shape, key)) throw new TypeError(`${key} is not allowed`)
     result[key] = entry
   }
   return /** @type {import('../schemas/inputs.js').UserParams[K]} */ (result)
 }
 
-/** Normalize a ticker without relying on client state. */
+/** Normalize a ticker without relying on client state.
+ * @returns {string}
+ */
 export const normalizeSymbol = (value) => {
-  if (!validate(text, value)) {
-    throw new TypeError('symbol must be a non-empty string')
-  }
+  assertInput(text, value, 'symbol ')
   return value.trim().toUpperCase()
 }
 
@@ -44,18 +44,12 @@ export const decimalValue = (value, field, { positive = true, stringOnly = false
 
 /** Validate monetary convenience sizing before converting it to exact decimals. */
 export const orderAmount = (value) => {
-  if (!validate(amountInUSD, value)) {
-    throw new TypeError('amountInUSD must be a finite number greater than zero')
-  }
+  assertInput(amountInUSD, value)
   return new Decimal(value)
 }
 
 /** Validate the effective spread threshold in percentage points. */
-export const validateMaxSpreadPercent = (value) => {
-  if (!validate(maxSpreadPercent, value)) {
-    throw new TypeError('maxSpreadPercent must be a finite number greater than 0 and at most 2')
-  }
-}
+export const validateMaxSpreadPercent = value => assertInput(maxSpreadPercent, value)
 
 /** Convert a decimal for a report, rejecting overflow and loss of nonzero magnitude. */
 export const reportNumber = (value) => {
@@ -67,8 +61,8 @@ export const reportNumber = (value) => {
 }
 
 /** Validate a wire price without rounding its significant digits before sizing or valuation. */
-export const quotePrice = (quote, field) => {
-  const decimal = decimalValue(quote?.[field], 'quote.' + field, { stringOnly: true })
+export const quotePrice = (value, field) => {
+  const decimal = decimalValue(value, 'quote.' + field, { stringOnly: true })
   // Preserve the range guard for overflow and positive prices that would underflow to zero.
   reportNumber(decimal)
   return decimal

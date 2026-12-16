@@ -1,11 +1,12 @@
 import { validate } from 'zod/mini'
 import { assertInput, boolean, price } from '../schemas/fields.js'
 import { beforeSubmit as callback, sellOptions } from '../schemas/inputs.js'
+import { combinations, placement } from '../schemas/requests.js'
 import { tradability } from '../schemas/responses.js'
-import * as endpointAsserts from './endpointAsserts.js'
-import { decimalValue, normalizeSymbol, publicOptions, quotePrice, validateMaxSpreadPercent } from './publicInputs.js'
-import { logError } from './logError.js'
-import { prepareAutomaticSellQuantity, prepareSellQuantity, validateBufferSteps } from './prepareSellQuantity.js'
+import { placeOrder as assertOrder } from './endpointAsserts.js'
+import { decimalValue, normalizeSymbol, quotePrice } from './publicInputs.js'
+import { logAndRethrow } from './logError.js'
+import { automaticSellQuantity, bufferSellQuantity, validateBufferSteps } from './prepareSellQuantity.js'
 
 const guardedOrders = new WeakMap()
 
@@ -21,61 +22,88 @@ export const consumeOrderGuard = (main, payload) => {
 /** @param {Sizing} options */
 export const validatePlacementOptions = (side, options) => {
   const { bufferSteps, maxSellQuantity, beforeSubmit, quantityMode } = options
-  if (beforeSubmit !== undefined && !validate(callback, beforeSubmit)) {
-    throw new TypeError('beforeSubmit must be a function')
-  }
+  if (beforeSubmit !== undefined) assertInput(callback, beforeSubmit)
   if (bufferSteps !== undefined) validateBufferSteps(bufferSteps)
-  if (maxSellQuantity !== undefined) decimalValue(maxSellQuantity, 'maxSellQuantity', { stringOnly: true })
+  const cap = maxSellQuantity === undefined ? undefined : decimalValue(maxSellQuantity, 'maxSellQuantity', { stringOnly: true })
   assertInput(sellOptions, { side, bufferSteps, maxSellQuantity, quantityMode })
+  return { bufferSteps, cap, quantityMode }
 }
 
-export const hasSellSizing = (main, payload, { bufferSteps, maxSellQuantity, quantityMode }) => {
+export const hasSellSizing = (main, payload, { bufferSteps, cap, quantityMode }) => {
   if (quantityMode === 'EXACT') return false
   const reserve = payload.side === 'SELL' ? main.estimatedExitBuffer : undefined
   if (quantityMode === 'ESTIMATED_EXIT' && bufferSteps === undefined && reserve === undefined) {
     throw new TypeError('ESTIMATED_EXIT requires estimatedExitBuffer or explicit bufferSteps')
   }
-  return bufferSteps !== undefined || maxSellQuantity !== undefined || reserve !== undefined
+  return bufferSteps !== undefined || cap !== undefined || reserve !== undefined
 }
 
-/** @param {Sizing} options */
-export const applySellSizing = (main, payload, rules, options, { estimatedExit = false, round = false } = {}) => {
-  const { bufferSteps, maxSellQuantity, quantityMode } = options
-  if (quantityMode === 'EXACT' || payload.side !== 'SELL') return
-  const reserve = main.estimatedExitBuffer
-  if (bufferSteps === undefined && maxSellQuantity === undefined && reserve === undefined && !round) return
-  let quantity = decimalValue(payload.quantity, 'quantity')
-  if (maxSellQuantity !== undefined && quantity.gt(maxSellQuantity)) quantity = decimalValue(maxSellQuantity, 'maxSellQuantity')
-  const fullCap = maxSellQuantity !== undefined && quantity.gte(
-    decimalValue(maxSellQuantity, 'maxSellQuantity').divToInt(rules.stepSize).times(rules.stepSize))
-  if (bufferSteps === undefined && reserve !== undefined && (estimatedExit || fullCap)) {
-    payload.quantity = prepareAutomaticSellQuantity({ quantity: quantity.toString(), stepSize: rules.stepSize.toString(), reserveQuantity: reserve })
-    return
-  }
-  if (bufferSteps === undefined && maxSellQuantity === undefined && !round) return
-  payload.quantity = prepareSellQuantity({ quantity: quantity.toString(), stepSize: rules.stepSize.toString(), bufferSteps: bufferSteps ?? 0 })
-}
+/** @typedef {import('./decimal.js').default} Decimal */
+/** @typedef {{price?: Decimal, quantity?: Decimal, notional?: Decimal}} OrderValues */
 
-/** Build a Binance payload with public defaults and decimal strings. */
-export const placementPayload = (params) => {
-  const payload = publicOptions(params, 'order')
+/** Keep parsed decimals separate from the original strings used for signing.
+ * @param {Decimal} [amount] Validated amount for monetary orders.
+ */
+export const preparePlacement = (payload, amount) => {
+  /** @type {OrderValues} */
+  const values = {}
   payload.symbol = normalizeSymbol(payload.symbol)
-  if (payload.side == null) payload.side = 'BUY'
-  if (payload.timeInForce == null) payload.timeInForce = 'DAY'
-  if (payload.quoteAsset == null) payload.quoteAsset = 'USDC'
-  // Explicit nulls are invalid inputs, not omitted defaults.
-  for (const field of ['side', 'timeInForce', 'quoteAsset']) {
-    if (params[field] === null) throw new TypeError(`${field} cannot be null`)
+  // Insert the monetary field before defaults to preserve the signed parameter order.
+  if (amount) {
+    if (payload.orderType === 'MARKET' && payload.side !== 'SELL') {
+      values.notional = amount
+      payload.notional = amount.toString()
+    } else payload.quantity = '1'
   }
-  for (const field of ['price', 'quantity', 'notional']) {
+  for (const [field, fallback] of Object.entries({ side: 'BUY', timeInForce: 'DAY', quoteAsset: 'USDC' })) {
+    if (payload[field] === null) throw new TypeError(`${field} cannot be null`)
+    if (payload[field] === undefined) payload[field] = fallback
+  }
+  for (const field of amount ? ['price'] : ['price', 'quantity', 'notional']) {
     if (payload[field] === undefined) continue
     const decimal = decimalValue(payload[field], field)
+    values[field] = decimal
+    if (typeof payload[field] === 'number') payload[field] = decimal.toString()
     if (field === 'price' && !validate(price, typeof payload.price === 'string' ? payload.price : decimal.toString())) {
       throw new TypeError('price must have at most 2 decimal places')
     }
-    if (typeof payload[field] === 'number') payload[field] = decimal.toString()
   }
-  return payload
+  return { payload, values, amount }
+}
+
+/** Check the order before any lookup. Only the quantity can change during sizing. */
+export const loadPlacementRules = (main, order, adjustQuantity = false) => {
+  const { payload } = order
+  if (adjustQuantity && payload.quantity === undefined) decimalValue(payload.quantity, 'quantity')
+  order.checkedQuantity = assertOrder(adjustQuantity ? { ...payload, quantity: '1' } : payload).quantity
+  return loadOrderRules(main, payload.symbol)
+}
+
+/** Size once, cap before buffering, and leave unsized order strings untouched.
+ * @param {{ bid?: Decimal, round?: boolean }} options
+ */
+export const sizeOrder = (main, { payload, values, amount }, { stepSize }, sizing, options = {}) => {
+  const { bufferSteps, cap, quantityMode } = sizing
+  if (quantityMode === 'EXACT') return
+  const { bid, round } = options
+  const reference = bid ?? values.price
+  let quantity = amount ? amount.divToInt(reference.times(stepSize)).times(stepSize) : values.quantity
+  const reserve = payload.side === 'SELL' ? main.estimatedExitBuffer : undefined
+  const roundDown = bufferSteps !== undefined || cap !== undefined || round
+  const adjust = roundDown || reserve !== undefined
+  if (!amount && !adjust) return
+
+  // Explicit quantities are already positive. Unadjusted LIMITs report zero via the endpoint schema.
+  if (quantity === undefined || (amount && (bid || adjust))) decimalValue(quantity, 'quantity')
+  if (cap && quantity.gt(cap)) quantity = cap
+  if (bufferSteps === undefined && reserve !== undefined &&
+    (!amount || (cap && quantity.gte(cap.divToInt(stepSize).times(stepSize))))) {
+    quantity = automaticSellQuantity(quantity, stepSize, reserve)
+  } else if (roundDown) {
+    quantity = bufferSellQuantity(quantity, stepSize, bufferSteps ?? 0)
+  }
+  values.quantity = quantity
+  payload.quantity = quantity.toString()
 }
 
 /** Validate a separate rule snapshot from the client cache for each placement. */
@@ -97,14 +125,16 @@ export const loadOrderRules = async (main, symbol) => {
   return parsed
 }
 
-/** Reject sizes and sessions that violate the fetched symbol rules. */
-export const validateOrderRules = (payload, rules, estimatedNotional) => {
+/** Reject sizes and sessions that violate the fetched symbol rules.
+ * @param {OrderValues} [values] Parsed operands when available.
+ */
+export const validateOrderRules = (payload, rules, estimatedNotional, values = {}) => {
   if (rules.tradability !== 'BUY_SELL' && rules.tradability !== payload.side) {
     throw new RangeError(`${payload.symbol} does not allow ${payload.side} orders`)
   }
   let quantity
   if (payload.quantity !== undefined) {
-    quantity = decimalValue(payload.quantity, 'quantity')
+    quantity = values.quantity ?? decimalValue(payload.quantity, 'quantity')
     if (!quantity.mod(rules.stepSize).isZero()) throw new RangeError('quantity must be an exact stepSize increment')
     if ((rules.minQty !== undefined && quantity.lt(rules.minQty)) || quantity.gt(rules.maxQty)) {
       throw new RangeError('quantity is outside symbol bounds')
@@ -121,17 +151,20 @@ export const validateOrderRules = (payload, rules, estimatedNotional) => {
       requireFlag(payload.tradingSession === 'RTH' ? 'fractionable' : 'fractionableEh')
     }
   }
-  const notional = payload.notional !== undefined ? decimalValue(payload.notional, 'notional')
-    : payload.price !== undefined ? quantity.times(payload.price) : estimatedNotional
+  const notional = payload.notional !== undefined ? values.notional ?? decimalValue(payload.notional, 'notional')
+    : payload.price !== undefined ? quantity.times(values.price ?? payload.price) : estimatedNotional
+  validateNotional(notional, rules)
+}
+
+const validateNotional = (notional, rules) => {
   if (notional && (notional.lt(rules.minNotional) || notional.gt(rules.maxNotional))) {
     throw new RangeError('notional is outside symbol bounds')
   }
 }
 
 /** Check the opposing quote with exact decimals; this cannot guarantee a resting order. */
-const assertNonMarketable = (payload, reference) => {
+const assertNonMarketable = (payload, price, reference) => {
   const field = payload.side === 'BUY' ? 'askPrice' : 'bidPrice'
-  const price = decimalValue(payload.price, 'price')
   const marketable = payload.side === 'BUY' ? price.gte(reference) : price.lte(reference)
   if (marketable) {
     throw new RangeError(`rejectMarketable: ${payload.side} limit price ${payload.price} is marketable against ${field} ${reference}`)
@@ -146,42 +179,52 @@ const assertMaxSpread = (bid, ask, maxSpreadPercent) => {
   }
 }
 
-const prepareOrder = async (main, payload, rules,
-  { estimatedNotional, estimateMarketSellNotional = false, rejectMarketable = false, maxSpreadPercent = 2, quote } = {}) => {
-  validateMaxSpreadPercent(maxSpreadPercent)
-  endpointAsserts.placeOrder(payload)
-  validateOrderRules(payload, rules, estimatedNotional)
-  if (quote === undefined) quote = await main.getQuote(payload.symbol)
+// Reread both getters for the spread. Reuse the parsed bid only for an identical wire value.
+export const orderBid = (quote, symbol, previous) => {
+  if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== symbol) {
+    throw new TypeError('quote.symbol does not match the order symbol')
+  }
+  const raw = quote?.bidPrice
+  return previous && previous.raw === raw ? previous : { quote, raw, bid: quotePrice(raw, 'bidPrice') }
+}
+
+const prepareOrder = async (main, order, rules, options) => {
+  const { payload, values, checkedQuantity } = order
+  const { estimatedNotional, estimateMarketSellNotional, rejectMarketable, maxSpreadPercent = 2, sizingQuote } = options
+  if (!Object.hasOwn(order, 'checkedQuantity')) {
+    // sellPositions builds its first complete order after sizing.
+    assertOrder(payload)
+  } else if (payload.quantity !== checkedQuantity) {
+    assertInput(placement.quantity, payload.quantity, 'placeOrder.quantity ')
+    assertInput(combinations.placeOrder, payload, 'placeOrder')
+  }
+  validateOrderRules(payload, rules, estimatedNotional, values)
+  const quote = sizingQuote ? sizingQuote.quote : await main.getQuote(payload.symbol)
   let bid
   try {
-    if (quote?.symbol !== undefined && normalizeSymbol(quote.symbol) !== payload.symbol) {
-      throw new TypeError('quote.symbol does not match the order symbol')
-    }
-    bid = quotePrice(quote, 'bidPrice')
-    const ask = quotePrice(quote, 'askPrice')
+    bid = orderBid(quote, payload.symbol, sizingQuote).bid
+    const ask = quotePrice(quote?.askPrice, 'askPrice')
     assertMaxSpread(bid, ask, maxSpreadPercent)
-    if (rejectMarketable) assertNonMarketable(payload, payload.side === 'BUY' ? ask : bid)
+    if (rejectMarketable) assertNonMarketable(payload, values.price, payload.side === 'BUY' ? ask : bid)
   } catch (error) {
-    await logError(main, error)
-    throw error
+    return await logAndRethrow(main, error)
   }
-  if (estimateMarketSellNotional) {
-    validateOrderRules(payload, rules, decimalValue(payload.quantity, 'quantity').times(bid))
+  if (estimateMarketSellNotional) validateNotional(values.quantity.times(bid), rules)
+  if (payload.clientOrderId === undefined) {
+    payload.clientOrderId = main.createClientOrderId()
+    assertInput(placement.clientOrderId, payload.clientOrderId, 'placeOrder.clientOrderId ')
   }
-  if (payload.clientOrderId === undefined) payload.clientOrderId = main.createClientOrderId()
-  endpointAsserts.placeOrder(payload)
-  return payload
 }
 
 /** Validate, check the spread against one quote, and submit once with a reconciliation ID. */
-export const submitOrder = async (main, payload, rules, options = {}) => {
-  await prepareOrder(main, payload, rules, options)
+export const submitOrder = async (main, order, rules, options = {}) => {
+  const { payload } = order
+  await prepareOrder(main, order, rules, options)
   if (options.beforeSubmit !== undefined) {
     try {
       await options.beforeSubmit(Object.freeze({ ...payload, maxSpreadPercent: options.maxSpreadPercent ?? 2, quantityMode: 'EXACT' }))
     } catch (error) {
-      await logError(main, error, 'placeOrder', payload)
-      throw error
+      return await logAndRethrow(main, error, 'placeOrder', payload)
     }
   }
   guardedOrders.set(payload, main)

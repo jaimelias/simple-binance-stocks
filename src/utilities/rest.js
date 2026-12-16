@@ -1,7 +1,7 @@
 import { endpoints } from './endpointsMaster.js'
 import * as asserts from './endpointAsserts.js'
 import { consumeOrderGuard } from './orderPreparation.js'
-import { logError } from './logError.js'
+import { logAndRethrow } from './logError.js'
 
 /** Validate once at the transport boundary and preserve the original failure for reconciliation. */
 export const apiClient = async (main, key, payload, send) => {
@@ -13,8 +13,7 @@ export const apiClient = async (main, key, payload, send) => {
     asserts[key](payload)
     return await send(main, endpoints[key], payload)
   } catch (error) {
-    await logError(main, error, key, payload)
-    throw error
+    return await logAndRethrow(main, error, key, payload)
   }
 }
 

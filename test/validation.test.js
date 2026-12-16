@@ -108,6 +108,36 @@ test('response checks preserve extra fields, conditional identifiers, empty bodi
   }
 })
 
+test('acknowledgement getters check status before deciding whether to read the identifier', () => {
+  for (const [name, field] of [['placeOrder', 'orderId'], ['cancelOrder', 'orderId'],
+    ['mint', 'issuerRequestId'], ['redeem', 'issuerRequestId']]) {
+    const { validateResponse } = endpoints[name]
+    for (const [statuses, valid, expected] of [
+      [['?'], false, ['status']],
+      [['F', 'S'], false, ['status', 'status', field]],
+      [['S', 'F'], true, ['status', 'status']]
+    ]) {
+      const reads = []
+      const response = {
+        get status() { reads.push('status'); return statuses.shift() },
+        get [field]() { reads.push(field); return '' }
+      }
+      assert.equal(validateResponse(response), valid)
+      assert.deepEqual(reads, expected)
+    }
+  }
+})
+
+test('response validators accept fields supplied by a custom getter without a property descriptor', () => {
+  for (const [name, fields] of Object.entries({
+    cancelOrder: { status: 'S', orderId: 'id' }, mint: { status: 'P', issuerRequestId: 'id' },
+    cancelAllOrders: { success: false }, listenKey: { listenKey: 'key' }
+  })) {
+    const response = new Proxy({}, { get: (_, key) => fields[key] })
+    assert.equal(endpoints[name].validateResponse(response), true, name)
+  }
+})
+
 test('public option filtering, normalization and errors precede dispatch', async () => {
   const client = new GasClient()
   const calls = []

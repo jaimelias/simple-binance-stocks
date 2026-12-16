@@ -1,6 +1,6 @@
 {
   "name": "simple-binance-stocks",
-  "version": "3.0.1",
+  "version": "3.0.2",
   "description": "USDC-based Binance Stocks REST client for Cloudflare Workers, Node.js and Google Apps Script",
   "type": "module",
   "main": "./src/BinanceStocksNode.js",
@@ -24,6 +24,6 @@
     "webpack-cli": "^7.2.3"
   },
   "dependencies": {
-    "zod": "4.6.7"
+    "zod": "^4.6.7"
   }
 }
