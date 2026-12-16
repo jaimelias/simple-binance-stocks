@@ -1,6 +1,12 @@
+import { validate } from 'zod/mini'
+import { boolean, nonnegativeInt } from '../schemas/fields.js'
+import { accepts, rows, tradeRow } from '../schemas/responses.js'
 import Decimal from '../utilities/decimal.js'
 import { publicOptions, normalizeSymbol, decimalValue, quotePrice } from '../utilities/publicInputs.js'
 import { unrealizedPnl } from '../utilities/unrealizedPnl.js'
+
+// The remaining fields are read and validated individually for their distinct error messages.
+const validTrade = accepts(tradeRow)
 
 /** Compare complete JSON rows independently of object property order. */
 const canonicalRow = (value) => {
@@ -67,8 +73,8 @@ export const getEquitySnapshot = async (main, options, includeQuotes = true) => 
   let consumed = 0
   for (let current = 1; ; current++) {
     const page = await main.getTradeHistory({ ...window, size: 100, current })
-    if (!page || !Number.isSafeInteger(page.total) || page.total < 0 ||
-        page.page !== current || page.size !== 100 || !Array.isArray(page.rows)) {
+    if (!page || !validate(nonnegativeInt, page.total) ||
+        page.page !== current || page.size !== 100 || !validate(rows, page.rows)) {
       throw new TypeError('Invalid trade history pagination metadata')
     }
     if (expectedTotal === undefined) expectedTotal = page.total
@@ -77,15 +83,13 @@ export const getEquitySnapshot = async (main, options, includeQuotes = true) => 
     }
     const previousCount = executions.size
     for (const row of page.rows) {
-      if (!row || typeof row !== 'object' || Array.isArray(row) ||
-          typeof row.executionId !== 'string' || !row.executionId.trim() ||
-          !['BUY', 'SELL'].includes(row.side) || (row.quote !== undefined && row.quote !== 'USDC')) {
+      if (!validTrade(row)) {
         throw new TypeError('Malformed trade history row')
       }
       const symbol = normalizeSymbol(row.symbol)
       const quantity = decimalValue(row.qty, 'trade.qty', { stringOnly: true })
       const price = decimalValue(row.price, 'trade.price', { stringOnly: true })
-      if (!Number.isSafeInteger(row.executionAt) || row.executionAt < 0) {
+      if (!validate(nonnegativeInt, row.executionAt)) {
         throw new TypeError('trade.executionAt must be a nonnegative safe integer')
       }
       if (executions.has(row.executionId)) {
@@ -129,8 +133,8 @@ export const getEquitySnapshot = async (main, options, includeQuotes = true) => 
 
 /** Return decimal strings and optional bid-based PnL. History-only reads leave both PnL fields null. */
 export const getEquityWallet = async (main, options = {}) => {
-  const { includeQuotes = true, ...window } = publicOptions(options, ['startTime', 'endTime', 'recvWindow', 'includeQuotes'])
-  if (typeof includeQuotes !== 'boolean') throw new TypeError('includeQuotes must be a boolean')
+  const { includeQuotes = true, ...window } = publicOptions(options, 'getEquityWallet')
+  if (!validate(boolean, includeQuotes)) throw new TypeError('includeQuotes must be a boolean')
   const positions = await getEquitySnapshot(main, window, includeQuotes)
   const wallet = {}
   for (const [symbol, position] of positions) {

@@ -1,23 +1,29 @@
+import { validate } from 'zod/mini'
+import { decimalString, plainObject, text } from '../schemas/fields.js'
+import { amountInUSD, maxSpreadPercent, optionKeys } from '../schemas/inputs.js'
 import Decimal from './decimal.js'
 
-/** Copy only supported public options, rejecting likely caller mistakes. */
-export const publicOptions = (value, fields) => {
-  if (value === null || typeof value !== 'object' ||
-      ![Object.prototype, null].includes(Object.getPrototypeOf(value))) {
-    throw new TypeError('Options must be a plain object')
-  }
+/**
+ * Check the keys first. Method-specific value checks run after undefined entries are omitted.
+ * @template {keyof import('../schemas/inputs.js').UserParams} K
+ * @param {unknown} value
+ * @param {K} method
+ * @returns {import('../schemas/inputs.js').UserParams[K]}
+ */
+export const publicOptions = (value, method) => {
+  if (!validate(plainObject, value)) throw new TypeError('Options must be a plain object')
   const result = {}
   for (const [key, entry] of Object.entries(value)) {
     if (entry === undefined) continue
-    if (!fields.includes(key)) throw new TypeError(`${key} is not allowed`)
+    if (!validate(optionKeys[method], key)) throw new TypeError(`${key} is not allowed`)
     result[key] = entry
   }
-  return result
+  return /** @type {import('../schemas/inputs.js').UserParams[K]} */ (result)
 }
 
 /** Normalize a ticker without relying on client state. */
 export const normalizeSymbol = (value) => {
-  if (typeof value !== 'string' || !value.trim()) {
+  if (!validate(text, value)) {
     throw new TypeError('symbol must be a non-empty string')
   }
   return value.trim().toUpperCase()
@@ -25,7 +31,7 @@ export const normalizeSymbol = (value) => {
 
 /** Parse public decimal inputs; response fields may require strings only. */
 export const decimalValue = (value, field, { positive = true, stringOnly = false } = {}) => {
-  if (stringOnly && typeof value !== 'string') throw new TypeError(`${field} must be a decimal string`)
+  if (stringOnly && !validate(decimalString, value)) throw new TypeError(`${field} must be a decimal string`)
   let decimal
   try {
     decimal = new Decimal(value)
@@ -38,7 +44,7 @@ export const decimalValue = (value, field, { positive = true, stringOnly = false
 
 /** Validate monetary convenience sizing before converting it to exact decimals. */
 export const orderAmount = (value) => {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+  if (!validate(amountInUSD, value)) {
     throw new TypeError('amountInUSD must be a finite number greater than zero')
   }
   return new Decimal(value)
@@ -46,7 +52,7 @@ export const orderAmount = (value) => {
 
 /** Validate the effective spread threshold in percentage points. */
 export const validateMaxSpreadPercent = (value) => {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > 2) {
+  if (!validate(maxSpreadPercent, value)) {
     throw new TypeError('maxSpreadPercent must be a finite number greater than 0 and at most 2')
   }
 }

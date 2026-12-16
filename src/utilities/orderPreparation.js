@@ -1,3 +1,7 @@
+import { validate } from 'zod/mini'
+import { assertInput, boolean, price } from '../schemas/fields.js'
+import { beforeSubmit as callback, sellOptions } from '../schemas/inputs.js'
+import { tradability } from '../schemas/responses.js'
 import * as endpointAsserts from './endpointAsserts.js'
 import { decimalValue, normalizeSymbol, publicOptions, quotePrice, validateMaxSpreadPercent } from './publicInputs.js'
 import { logError } from './logError.js'
@@ -12,28 +16,17 @@ export const consumeOrderGuard = (main, payload) => {
   return true
 }
 
-export const placementFields = [
-  'symbol', 'side', 'timeInForce', 'walletType', 'tokenize', 'clientOrderId', 'recvWindow', 'quoteAsset'
-]
+/** @typedef {Pick<import('../schemas/inputs.js').UserParams['placeOrder'], 'bufferSteps' | 'maxSellQuantity' | 'beforeSubmit' | 'quantityMode'>} Sizing */
 
-export const validatePlacementOptions = (side, { bufferSteps, maxSellQuantity, beforeSubmit, quantityMode }) => {
-  if (beforeSubmit !== undefined && typeof beforeSubmit !== 'function') {
+/** @param {Sizing} options */
+export const validatePlacementOptions = (side, options) => {
+  const { bufferSteps, maxSellQuantity, beforeSubmit, quantityMode } = options
+  if (beforeSubmit !== undefined && !validate(callback, beforeSubmit)) {
     throw new TypeError('beforeSubmit must be a function')
   }
   if (bufferSteps !== undefined) validateBufferSteps(bufferSteps)
   if (maxSellQuantity !== undefined) decimalValue(maxSellQuantity, 'maxSellQuantity', { stringOnly: true })
-  if (side !== 'SELL' && (bufferSteps !== undefined || maxSellQuantity !== undefined)) {
-    throw new TypeError('bufferSteps and maxSellQuantity are only supported for SELL orders')
-  }
-  if (quantityMode !== undefined && !['EXACT', 'ESTIMATED_EXIT'].includes(quantityMode)) {
-    throw new TypeError('quantityMode must be EXACT or ESTIMATED_EXIT')
-  }
-  if (quantityMode === 'EXACT' && (bufferSteps !== undefined || maxSellQuantity !== undefined)) {
-    throw new TypeError('EXACT quantityMode forbids bufferSteps and maxSellQuantity')
-  }
-  if (quantityMode === 'ESTIMATED_EXIT' && side !== 'SELL') {
-    throw new TypeError('ESTIMATED_EXIT quantityMode is only supported for SELL orders')
-  }
+  assertInput(sellOptions, { side, bufferSteps, maxSellQuantity, quantityMode })
 }
 
 export const hasSellSizing = (main, payload, { bufferSteps, maxSellQuantity, quantityMode }) => {
@@ -45,8 +38,9 @@ export const hasSellSizing = (main, payload, { bufferSteps, maxSellQuantity, qua
   return bufferSteps !== undefined || maxSellQuantity !== undefined || reserve !== undefined
 }
 
-export const applySellSizing = (main, payload, rules, { bufferSteps, maxSellQuantity, quantityMode },
-  { estimatedExit = false, round = false } = {}) => {
+/** @param {Sizing} options */
+export const applySellSizing = (main, payload, rules, options, { estimatedExit = false, round = false } = {}) => {
+  const { bufferSteps, maxSellQuantity, quantityMode } = options
   if (quantityMode === 'EXACT' || payload.side !== 'SELL') return
   const reserve = main.estimatedExitBuffer
   if (bufferSteps === undefined && maxSellQuantity === undefined && reserve === undefined && !round) return
@@ -64,7 +58,7 @@ export const applySellSizing = (main, payload, rules, { bufferSteps, maxSellQuan
 
 /** Build a Binance payload with public defaults and decimal strings. */
 export const placementPayload = (params) => {
-  const payload = publicOptions(params, [...placementFields, 'orderType', 'price', 'quantity', 'notional', 'tradingSession'])
+  const payload = publicOptions(params, 'order')
   payload.symbol = normalizeSymbol(payload.symbol)
   if (payload.side == null) payload.side = 'BUY'
   if (payload.timeInForce == null) payload.timeInForce = 'DAY'
@@ -76,8 +70,7 @@ export const placementPayload = (params) => {
   for (const field of ['price', 'quantity', 'notional']) {
     if (payload[field] === undefined) continue
     const decimal = decimalValue(payload[field], field)
-    if (field === 'price' && (decimal.decimalPlaces() > 2 ||
-        (typeof payload.price === 'string' && (payload.price.split('.')[1] || '').length > 2))) {
+    if (field === 'price' && !validate(price, typeof payload.price === 'string' ? payload.price : decimal.toString())) {
       throw new TypeError('price must have at most 2 decimal places')
     }
     if (typeof payload[field] === 'number') payload[field] = decimal.toString()
@@ -88,7 +81,7 @@ export const placementPayload = (params) => {
 /** Validate a separate rule snapshot from the client cache for each placement. */
 export const loadOrderRules = async (main, symbol) => {
   const rules = await main.getSymbolInfo(symbol)
-  if (!rules || rules.symbol !== symbol || !['BUY_SELL', 'BUY', 'SELL', 'NONE'].includes(rules.tradability)) {
+  if (!rules || rules.symbol !== symbol || !validate(tradability, rules.tradability)) {
     throw new TypeError(`Missing or malformed symbol rules for ${symbol}`)
   }
   const parsed = { ...rules }
@@ -119,7 +112,7 @@ export const validateOrderRules = (payload, rules, estimatedNotional) => {
   }
   if (payload.orderType === 'LIMIT') {
     const requireFlag = field => {
-      if (typeof rules[field] !== 'boolean') throw new TypeError(`Missing or malformed symbol.${field}`)
+      if (!validate(boolean, rules[field])) throw new TypeError(`Missing or malformed symbol.${field}`)
       if (!rules[field]) throw new RangeError(`${payload.symbol} does not support ${field}`)
     }
     if (payload.tradingSession !== 'RTH') requireFlag('extendedSession')

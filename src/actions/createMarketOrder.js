@@ -1,12 +1,12 @@
 import { publicOptions, orderAmount, decimalValue, normalizeSymbol, quotePrice, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
 import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
-import { placementFields, placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
+import { placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
 import { logError } from '../utilities/logError.js'
 
 /** Buy by notional or size a sell using one bid quote, always guarding the spread. */
 export const createMarketOrder = async (main, options) => {
-  const { amountInUSD, maxSpreadPercent = 2, bufferSteps, maxSellQuantity, beforeSubmit, ...params } = publicOptions(options,
-    [...placementFields, 'amountInUSD', 'maxSpreadPercent', 'bufferSteps', 'maxSellQuantity', 'beforeSubmit'])
+  const { amountInUSD, maxSpreadPercent = 2, bufferSteps, maxSellQuantity, beforeSubmit, ...params } =
+    publicOptions(options, 'createMarketOrder')
   validateMaxSpreadPercent(maxSpreadPercent)
   const amount = orderAmount(amountInUSD)
   const payload = placementPayload({ ...params, orderType: 'MARKET',

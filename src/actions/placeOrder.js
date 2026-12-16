@@ -1,12 +1,11 @@
 import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
 import { decimalValue, publicOptions, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
-import { placementFields, placementPayload, loadOrderRules, validatePlacementOptions, hasSellSizing, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
+import { placementPayload, loadOrderRules, validatePlacementOptions, hasSellSizing, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
 
 /** Place an explicit Binance order with optional SELL sizing. */
 export const placeOrder = async (main, params) => {
-  const { maxSpreadPercent = 2, bufferSteps, maxSellQuantity, beforeSubmit, quantityMode, ...fields } = publicOptions(params,
-    [...placementFields, 'orderType', 'price', 'quantity', 'notional', 'tradingSession', 'maxSpreadPercent',
-      'bufferSteps', 'maxSellQuantity', 'beforeSubmit', 'quantityMode'])
+  const { maxSpreadPercent = 2, bufferSteps, maxSellQuantity, beforeSubmit, quantityMode, ...fields } =
+    publicOptions(params, 'placeOrder')
   validateMaxSpreadPercent(maxSpreadPercent)
   const payload = placementPayload(fields)
   const options = { bufferSteps, maxSellQuantity, beforeSubmit, quantityMode }

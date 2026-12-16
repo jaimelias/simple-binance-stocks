@@ -1,14 +1,16 @@
+import { validate } from 'zod/mini'
+import { positions as positionList } from '../schemas/inputs.js'
 import { publicOptions, normalizeSymbol } from '../utilities/publicInputs.js'
 import { placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
 
 /** Sell all or selected wallet positions once, preserving each placement outcome. */
 export const sellPositions = async (main, positions, options = {}) => {
-  if (positions !== null && !Array.isArray(positions)) {
+  if (!validate(positionList, positions)) {
     throw new TypeError('positions must be null or an array of { symbol } objects')
   }
   const symbols = positions === null ? null : [...new Set(Array.from(positions, position =>
-    normalizeSymbol(publicOptions(position, ['symbol']).symbol)))]
-  const { bufferSteps, beforeSubmit } = publicOptions(options, ['bufferSteps', 'beforeSubmit'])
+    normalizeSymbol(publicOptions(position, 'position').symbol)))]
+  const { bufferSteps, beforeSubmit } = publicOptions(options, 'sellPositions')
   validatePlacementOptions('SELL', { bufferSteps, beforeSubmit })
   if (symbols?.length === 0) return []
 

@@ -15,7 +15,7 @@ const weight = (value, total) => {
 
 /** Build an estimated current portfolio, preserving unavailable successful quotes as null. */
 export const getPortfolio = async (main, options = {}) => {
-  const window = publicOptions(options, ['startTime', 'endTime', 'recvWindow'])
+  const window = publicOptions(options, 'getPortfolio')
   const equity = await getEquitySnapshot(main, window)
   // Read funding last so the free balance includes changes during history and valuation requests.
   const { amount: cashValue, balances } = await getFundingSnapshot(main, { recvWindow: window.recvWindow })

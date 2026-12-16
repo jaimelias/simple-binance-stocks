@@ -1,3 +1,5 @@
+import { validate } from 'zod/mini'
+import { bufferSteps as bufferSize } from '../schemas/inputs.js'
 import { decimalValue, publicOptions } from './publicInputs.js'
 
 export const estimatedExitBufferValue = (value = '0.00000001') => {
@@ -8,14 +10,14 @@ export const estimatedExitBufferValue = (value = '0.00000001') => {
 }
 
 export const validateBufferSteps = (bufferSteps) => {
-  if (!Number.isSafeInteger(bufferSteps) || bufferSteps < 0) {
+  if (!validate(bufferSize, bufferSteps)) {
     throw new TypeError('bufferSteps must be an explicitly supplied nonnegative safe integer')
   }
 }
 
 /** Conservatively size an estimated fractional exit; this does not verify available shares. */
 export const prepareSellQuantity = (options) => {
-  const { quantity, stepSize, bufferSteps } = publicOptions(options, ['quantity', 'stepSize', 'bufferSteps'])
+  const { quantity, stepSize, bufferSteps } = publicOptions(options, 'prepareSellQuantity')
   const amount = decimalValue(quantity, 'quantity', { stringOnly: true })
   const step = decimalValue(stepSize, 'stepSize', { stringOnly: true })
   validateBufferSteps(bufferSteps)

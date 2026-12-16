@@ -458,6 +458,8 @@ An empty portfolio has zero USD totals and null weights. Positive cash alone has
 
 ## Verification and build
 
+Run `npm ci` in a fresh checkout. The schemas in `src/schemas` use `zod/mini` for runtime validation and supply the JSDoc input and acknowledgement types. Webpack includes Zod Mini in the GAS script, so Apps Script needs no separate dependency installation.
+
 ```sh
 npm test
 npm run benchmark

@@ -1,14 +1,14 @@
+import { validate } from 'zod/mini'
+import { boolean } from '../schemas/fields.js'
 import { publicOptions, orderAmount, decimalValue, validateMaxSpreadPercent } from '../utilities/publicInputs.js'
 import { placeOrder as assertOrder } from '../utilities/endpointAsserts.js'
-import { placementFields, placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
+import { placementPayload, loadOrderRules, validatePlacementOptions, applySellSizing, submitOrder } from '../utilities/orderPreparation.js'
 
 /** Size a LIMIT order with a required spread check and optional marketability guard. */
 export const createLimitOrder = async (main, options) => {
   const { amountInUSD, entryPrice, rejectMarketable = false, maxSpreadPercent = 2,
-    bufferSteps, maxSellQuantity, beforeSubmit, ...params } = publicOptions(options,
-    [...placementFields, 'amountInUSD', 'entryPrice', 'tradingSession', 'rejectMarketable', 'maxSpreadPercent',
-      'bufferSteps', 'maxSellQuantity', 'beforeSubmit'])
-  if (typeof rejectMarketable !== 'boolean') throw new TypeError('rejectMarketable must be a boolean')
+    bufferSteps, maxSellQuantity, beforeSubmit, ...params } = publicOptions(options, 'createLimitOrder')
+  if (!validate(boolean, rejectMarketable)) throw new TypeError('rejectMarketable must be a boolean')
   validateMaxSpreadPercent(maxSpreadPercent)
   const amount = orderAmount(amountInUSD)
   const payload = placementPayload({ ...params, orderType: 'LIMIT', price: entryPrice, quantity: '1' })

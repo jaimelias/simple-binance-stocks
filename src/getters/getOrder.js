@@ -3,7 +3,7 @@ import { orderDetail } from '../utilities/endpointAsserts.js'
 
 /** Return raw order detail for either or both supplied identifiers. */
 export const getOrder = async (main, options) => {
-  const payload = publicOptions(options, ['orderId', 'clientOrderId', 'recvWindow'])
+  const payload = publicOptions(options, 'getOrder')
   orderDetail(payload)
   return main.apiClient('orderDetail', payload)
 }

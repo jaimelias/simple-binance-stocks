@@ -1,21 +1,15 @@
+import { accepts, conversionAck, listenAck, orderAck, rows, successAck } from '../schemas/responses.js'
+
 const prefix = '/sapi/v1/equity/'
-const endpoint = (path, method, security, allowEmpty = false, validateResponse) =>
-  Object.freeze({ path: prefix + path, method, security, allowEmpty, validateResponse })
-const object = value => value !== null && typeof value === 'object' && !Array.isArray(value)
-const nonEmpty = value => typeof value === 'string' && value.trim().length > 0
-const orderAck = value => object(value) && ['S', 'F'].includes(value.status) &&
-  (value.status === 'F' || nonEmpty(value.orderId))
-const conversionAck = value => object(value) && ['P', 'S', 'F'].includes(value.status) &&
-  (value.status === 'F' || nonEmpty(value.issuerRequestId))
-const successAck = value => object(value) && typeof value.success === 'boolean'
-const listenAck = value => object(value) && nonEmpty(value.listenKey)
+const endpoint = (path, method, security, allowEmpty = false, schema) =>
+  Object.freeze({ path: prefix + path, method, security, allowEmpty, validateResponse: schema && accepts(schema) })
 
 const fundingWallet = Object.freeze({
   path: '/sapi/v1/asset/get-funding-asset',
   method: 'POST',
   security: 'USER_DATA',
   readOnly: true,
-  validateResponse: Array.isArray
+  validateResponse: accepts(rows)
 })
 
 export const endpoints = Object.freeze({

@@ -1,13 +1,14 @@
+import { validate } from 'zod/mini'
+import { fundingRow, rows } from '../schemas/responses.js'
 import { publicOptions, decimalValue, reportNumber } from '../utilities/publicInputs.js'
 import { fundingWallet } from '../utilities/endpointAsserts.js'
 
 /** Keep the exact total for portfolio calculations alongside the one numeric funding report. */
 export const getFundingSnapshot = async (main, options = {}) => {
-  const payload = { ...publicOptions(options, ['recvWindow']), asset: 'USDC' }
+  const payload = { ...publicOptions(options, 'getFundingWallet'), asset: 'USDC' }
   fundingWallet(payload)
   const response = await main.apiClient('fundingWallet', payload)
-  if (!Array.isArray(response) || response.some(row => !row || typeof row !== 'object' ||
-      Array.isArray(row) || typeof row.asset !== 'string' || !row.asset.trim())) {
+  if (!validate(rows, response) || response.some(row => !validate(fundingRow, row))) {
     throw new TypeError('Malformed Funding Wallet response')
   }
   const records = response.filter(row => row.asset === 'USDC')
