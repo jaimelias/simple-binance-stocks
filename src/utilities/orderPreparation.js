@@ -26,7 +26,7 @@ export const validatePlacementOptions = (side, options) => {
   if (bufferSteps !== undefined) validateBufferSteps(bufferSteps)
   const cap = maxSellQuantity === undefined ? undefined : decimalValue(maxSellQuantity, 'maxSellQuantity', { stringOnly: true })
   assertInput(sellOptions, { side, bufferSteps, maxSellQuantity, quantityMode })
-  return { bufferSteps, cap, quantityMode }
+  return { bufferSteps, cap, maxSellQuantity, quantityMode }
 }
 
 export const hasSellSizing = (main, payload, { bufferSteps, cap, quantityMode }) => {
@@ -74,7 +74,8 @@ export const preparePlacement = (payload, amount) => {
 /** Check the order before any lookup. Only the quantity can change during sizing. */
 export const loadPlacementRules = (main, order, adjustQuantity = false) => {
   const { payload } = order
-  if (adjustQuantity && payload.quantity === undefined) decimalValue(payload.quantity, 'quantity')
+  // Numbers are already strings here. A caller's Decimal can override isZero().
+  if (adjustQuantity && typeof payload.quantity !== 'string') decimalValue(payload.quantity, 'quantity')
   order.checkedQuantity = assertOrder(adjustQuantity ? { ...payload, quantity: '1' } : payload).quantity
   return loadOrderRules(main, payload.symbol)
 }
@@ -85,19 +86,31 @@ export const loadPlacementRules = (main, order, adjustQuantity = false) => {
 export const sizeOrder = (main, { payload, values, amount }, { stepSize }, sizing, options = {}) => {
   const { bufferSteps, cap, quantityMode } = sizing
   if (quantityMode === 'EXACT') return
+  let quantity = values.quantity
   const { bid, round } = options
-  const reference = bid ?? values.price
-  let quantity = amount ? amount.divToInt(reference.times(stepSize)).times(stepSize) : values.quantity
+  if (amount) {
+    const reference = bid ?? values.price
+    quantity = amount.divToInt(reference.times(stepSize)).times(stepSize)
+  }
   const reserve = payload.side === 'SELL' ? main.estimatedExitBuffer : undefined
   const roundDown = bufferSteps !== undefined || cap !== undefined || round
   const adjust = roundDown || reserve !== undefined
   if (!amount && !adjust) return
 
-  // Explicit quantities are already positive. Unadjusted LIMITs report zero via the endpoint schema.
-  if (quantity === undefined || (amount && (bid || adjust))) decimalValue(quantity, 'quantity')
-  if (cap && quantity.gt(cap)) quantity = cap
-  if (bufferSteps === undefined && reserve !== undefined &&
-    (!amount || (cap && quantity.gte(cap.divToInt(stepSize).times(stepSize))))) {
+  // Unadjusted LIMITs report a rounded zero through the endpoint schema.
+  const custom = typeof payload.quantity !== 'string'
+  if (custom || (amount && (bid || adjust))) quantity = decimalValue(quantity, 'quantity')
+
+  // Custom Decimals observe both cap comparisons before serialization.
+  if (cap && quantity.gt(custom ? sizing.maxSellQuantity : cap)) quantity = cap
+  const automatic = bufferSteps === undefined && reserve !== undefined
+  const fullCap = cap && (custom || (amount && automatic)) && quantity.gte(cap.divToInt(stepSize).times(stepSize))
+  if (custom && quantity !== cap) {
+    quantity = decimalValue(quantity.toString(), 'quantity', { stringOnly: true })
+    // An overridden comparison or serializer can leave the parsed quantity above the cap.
+    if (cap && quantity.gt(cap)) quantity = cap
+  }
+  if (automatic && (!amount || fullCap)) {
     quantity = automaticSellQuantity(quantity, stepSize, reserve)
   } else if (roundDown) {
     quantity = bufferSellQuantity(quantity, stepSize, bufferSteps ?? 0)

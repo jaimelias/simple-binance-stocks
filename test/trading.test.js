@@ -1479,6 +1479,120 @@ for (const Client of [NodeClient, GasClient]) {
     assert.equal(params.quantity, '01.000')
   })
 
+  checkAutomatic('custom Decimal SELLs check the serialized quantity against limits before quoting', async ({ client, calls, state, errors }) => {
+    class Oversized extends Decimal { toString() { return '3' } }
+    state.rules.maxQty = '2'
+    const sell = { symbol: 'AAPL', side: 'SELL', quantity: new Oversized('1'), beforeSubmit: () => assert.fail('unexpected callback') }
+    for (const order of [direct(sell), { ...sell, orderType: 'MARKET' }, direct({ ...sell, bufferSteps: 0 })]) {
+      await assert.rejects(client.placeOrder(order), { name: 'RangeError', message: 'quantity is outside symbol bounds' })
+    }
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['exchangeInfo'])
+    assert.deepEqual(errors, [])
+  })
+
+  checkAutomatic('custom Decimal SELLs serialize once after capping and before automatic or manual buffering', async ({ client, calls }) => {
+    const reads = []
+    class Estimate extends Decimal {
+      gt(cap) { reads.push(['gt', cap]); return super.gt(cap) }
+      gte(cap) { reads.push(['gte', cap.toString()]); return super.gte(cap) }
+      toString() { reads.push('serialize'); return '001.2349' }
+    }
+    const snapshots = []
+    const sell = { symbol: 'AAPL', side: 'SELL', orderType: 'MARKET', maxSellQuantity: '001.5009',
+      beforeSubmit: order => snapshots.push(order.quantity) }
+    for (const bufferSteps of [undefined, 0, 2]) {
+      await client.placeOrder({ ...sell, quantity: new Estimate('1'), bufferSteps })
+      assert.deepEqual(reads.splice(0), [['gt', '001.5009'], ['gte', '1.5'], 'serialize'])
+    }
+    await client.placeOrder({ ...sell, quantity: new Estimate('2') })
+    assert.deepEqual(reads, [['gt', '001.5009']])
+    assert.deepEqual(snapshots, ['1.233', '1.234', '1.232', '1.499'])
+    assert.deepEqual(calls.filter(call => call.path.endsWith('/place')).map(call => call.payload.quantity), snapshots)
+  })
+
+  checkAutomatic('custom Decimal SELLs apply maxSellQuantity before buffering', async ({ client, calls }) => {
+    class Estimate extends Decimal { toString() { return '3' } }
+    const snapshots = []
+    const sell = { symbol: 'AAPL', side: 'SELL', quantity: new Estimate('1'),
+      beforeSubmit: order => snapshots.push(order.quantity) }
+    for (const order of [direct(sell), { ...sell, orderType: 'MARKET' }]) {
+      await client.placeOrder({ ...order, maxSellQuantity: '2' })
+      for (const bufferSteps of [undefined, 0, 2]) {
+        await client.placeOrder({ ...order, maxSellQuantity: '001.5009', bufferSteps })
+      }
+    }
+    const expected = ['2', '1.499', '1.5', '1.498']
+    assert.deepEqual(snapshots, [...expected, ...expected])
+    assert.deepEqual(calls.filter(call => call.path.endsWith('/place')).map(call => call.payload.quantity), snapshots)
+  })
+
+  check('custom Decimal SELLs respect exact maxSellQuantity even with an overridden gt', async ({ client, calls, state }) => {
+    class Estimate extends Decimal { gt() { return false } }
+    state.rules.stepSize = '0.000000000000000001'
+    const maxSellQuantity = '1.000000000000000001'
+    await client.placeOrder(direct({ side: 'SELL', quantity: new Estimate('1.000000000000000002'), maxSellQuantity }))
+    assert.equal(calls.at(-1).payload.quantity, maxSellQuantity)
+  })
+
+  checkAutomatic('custom Decimal SELLs recheck bounds and GTC rules after maxSellQuantity', async ({ client, calls, state, errors }) => {
+    class Estimate extends Decimal { toString() { return '3' } }
+    state.rules.minQty = '1.5'
+    const sell = direct({ side: 'SELL', quantity: new Estimate('1'), maxSellQuantity: '1.5009',
+      beforeSubmit: () => assert.fail('unexpected callback') })
+    await assert.rejects(client.placeOrder(sell), { name: 'RangeError', message: 'quantity is outside symbol bounds' })
+    await assert.rejects(client.placeOrder({ ...sell, timeInForce: 'GTC' }),
+      { name: 'TypeError', message: 'placeOrder: fractional GTC orders require tradingSession EXTENDED or 24H' })
+    assert.deepEqual(calls.map(call => call.path.split('/').at(-1)), ['exchangeInfo'])
+    assert.deepEqual(errors, [])
+  })
+
+  checkAutomatic('custom Decimal SELLs retain serialization errors and skip serialization in EXACT mode', async ({ client, calls, errors }) => {
+    const failure = new Error('serialization failed')
+    class Throws extends Decimal { toString() { throw failure } }
+    const sell = { symbol: 'AAPL', side: 'SELL', orderType: 'MARKET', quantity: new Throws('1') }
+    await assert.rejects(client.placeOrder({ ...sell, quantityMode: 'EXACT' }),
+      { name: 'TypeError', message: 'placeOrder.quantity must be a positive decimal string' })
+    assert.deepEqual(calls, [])
+    await assert.rejects(client.placeOrder(sell), error => error === failure)
+    for (const [value, name, message] of [
+      [2, 'TypeError', 'quantity must be a decimal string'],
+      ['bad', 'TypeError', 'quantity must be a positive decimal'],
+      ['0', 'RangeError', 'quantity must be greater than zero']
+    ]) {
+      class Invalid extends Decimal { toString() { return value } }
+      for (const bufferSteps of [undefined, 0]) {
+        await assert.rejects(client.placeOrder({ ...sell, quantity: new Invalid('1'), bufferSteps }), { name, message })
+      }
+    }
+    assert.ok(calls.every(call => call.path.endsWith('/exchangeInfo')))
+    assert.deepEqual(errors, [])
+  })
+
+  checkAutomatic('custom Decimal positivity checks run before and after loading SELL rules', async ({ client, calls }) => {
+    for (const failAt of [2, 3]) {
+      let checks = 0
+      class Estimate extends Decimal { isZero() { return ++checks === failAt } }
+      await assert.rejects(client.placeOrder(direct({ side: 'SELL', quantity: new Estimate('1') })),
+        { name: 'RangeError', message: 'quantity must be greater than zero' })
+      assert.equal(checks, failAt)
+      assert.equal(calls.length, failAt === 2 ? 0 : 1)
+    }
+  })
+
+  checkAutomatic('sellPositions validates custom Decimal wallet amounts and continues after a failed position', async ({ client, calls, state }) => {
+    class Oversized extends Decimal { toString() { return '3' } }
+    class Fraction extends Decimal { toString() { return '1.25' } }
+    client.getEquityWallet = () => ({ AAPL: { amount: new Oversized('1') }, MSFT: { amount: new Fraction('1') } })
+    state.handler = call => call.path.endsWith('/exchangeInfo')
+      ? { symbols: ['AAPL', 'MSFT'].map(symbol => ({ ...rules(), symbol, maxQty: '2' })) } : undefined
+    const [failed, submitted] = await client.sellPositions(null)
+    assert.equal(failed.quantity, '3')
+    assert.ok(failed.error instanceof RangeError)
+    assert.equal(failed.error.message, 'quantity is outside symbol bounds')
+    assert.equal(submitted.quantity, '1.249')
+    assert.deepEqual(calls.filter(call => call.path.endsWith('/place')).map(call => call.payload.symbol), ['MSFT'])
+  })
+
   check('market SELL sizing stops before the spread read while adjusted orders check notional after it', async ({ client, calls, errors }) => {
     const reads = []
     client.getQuote = () => ({
